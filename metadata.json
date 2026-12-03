@@ -1,0 +1,6 @@
+{
+  "name": "PitchBoard",
+  "description": "PitchBoard – Football Club Management",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
