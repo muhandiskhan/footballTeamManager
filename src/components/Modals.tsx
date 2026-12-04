@@ -302,6 +302,7 @@ export function PlayerProfileModal({
   player,
   club,
   onSave,
+  onDelete,
   onClose,
 }: {
   player: Player;
@@ -312,6 +313,7 @@ export function PlayerProfileModal({
     boxId: string | null;
     photo: string | null;
   }) => Promise<void>;
+  onDelete: () => Promise<void>;
   onClose: () => void;
 }) {
   const [tab, setTab] = useState<
@@ -325,6 +327,8 @@ export function PlayerProfileModal({
   const [editBoxId, setEditBoxId] = useState<string>(player.boxId || '');
   const [editPhoto, setEditPhoto] = useState<string | null>(player.photo);
   const [saving, setSaving] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [err, setErr] = useState('');
 
   const boxesForPos = club.comparisonBoxes.filter((b) => b.pos === editPos);
@@ -443,35 +447,81 @@ export function PlayerProfileModal({
               {err}
             </p>
           ) : null}
-          <button
-            className="btn"
-            type="button"
-            disabled={saving}
-            onClick={async () => {
-              if (!editName.trim()) {
-                setErr('Player name is required.');
-                return;
-              }
-              setSaving(true);
-              setErr('');
-              try {
-                await onSave({
-                  n: editName.trim(),
-                  pos: editPos,
-                  boxId: editBoxId || null,
-                  photo: editPhoto,
-                });
-              } catch (e) {
-                setErr(
-                  e instanceof Error ? e.message : 'Unable to save player.'
-                );
-              } finally {
-                setSaving(false);
-              }
-            }}
-          >
-            {saving ? 'Saving...' : 'Save'}
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <button
+              className="btn"
+              type="button"
+              disabled={saving || deleting}
+              onClick={async () => {
+                if (!editName.trim()) {
+                  setErr('Player name is required.');
+                  return;
+                }
+                setSaving(true);
+                setErr('');
+                try {
+                  await onSave({
+                    n: editName.trim(),
+                    pos: editPos,
+                    boxId: editBoxId || null,
+                    photo: editPhoto,
+                  });
+                } catch (e) {
+                  setErr(
+                    e instanceof Error ? e.message : 'Unable to save player.'
+                  );
+                } finally {
+                  setSaving(false);
+                }
+              }}
+            >
+              {saving ? 'Saving...' : 'Save'}
+            </button>
+
+            {!confirmingDelete ? (
+              <button
+                className="btn ghost"
+                type="button"
+                disabled={saving || deleting}
+                style={{ color: 'var(--red)', borderColor: 'var(--red)' }}
+                onClick={() => setConfirmingDelete(true)}
+              >
+                Delete player
+              </button>
+            ) : (
+              <>
+                <button
+                  className="btn red"
+                  type="button"
+                  disabled={saving || deleting}
+                  onClick={async () => {
+                    setDeleting(true);
+                    setErr('');
+                    try {
+                      await onDelete();
+                    } catch (e) {
+                      setErr(
+                        e instanceof Error
+                          ? e.message
+                          : 'Unable to delete player.'
+                      );
+                      setDeleting(false);
+                    }
+                  }}
+                >
+                  {deleting ? 'Deleting...' : 'Confirm delete'}
+                </button>
+                <button
+                  className="btn ghost"
+                  type="button"
+                  disabled={deleting}
+                  onClick={() => setConfirmingDelete(false)}
+                >
+                  Cancel
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -991,6 +1041,64 @@ export function PrintReportModal({
       >
         Print / Save as PDF
       </button>
+    </Modal>
+  );
+}
+
+export function ConfirmDeletePlayersModal({
+  title,
+  message,
+  confirmLabel,
+  onConfirm,
+  onClose,
+}: {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const [deleting, setDeleting] = useState(false);
+  const [err, setErr] = useState('');
+
+  return (
+    <Modal onClose={onClose}>
+      <h3 style={{ color: 'var(--red)' }}>{title}</h3>
+      <p style={{ marginBottom: 14 }}>{message}</p>
+      {err ? (
+        <p className="dn" style={{ marginBottom: 10 }}>
+          {err}
+        </p>
+      ) : null}
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          className="btn red"
+          type="button"
+          disabled={deleting}
+          onClick={async () => {
+            setDeleting(true);
+            setErr('');
+            try {
+              await onConfirm();
+            } catch (e) {
+              setErr(
+                e instanceof Error ? e.message : 'Unable to delete players.'
+              );
+              setDeleting(false);
+            }
+          }}
+        >
+          {deleting ? 'Deleting...' : confirmLabel}
+        </button>
+        <button
+          className="btn ghost"
+          type="button"
+          disabled={deleting}
+          onClick={onClose}
+        >
+          Cancel
+        </button>
+      </div>
     </Modal>
   );
 }

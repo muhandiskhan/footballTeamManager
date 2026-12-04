@@ -18,6 +18,7 @@ import type {
   ClubData,
   ClubNotificationPrefs,
   MatchItem,
+  Player,
 } from '../types';
 import { Avatar, BarChart, CalendarGrid, CountUp, StatCard } from './SharedUI';
 
@@ -251,21 +252,31 @@ export function CaptainPlayersPage({
   q,
   pf,
   mode,
+  selectedIds,
+  onChangeSelectedIds,
   onSearchChange,
   onFilterChange,
   onChangeMode,
   onOpenAddPlayer,
   onOpenProfile,
+  onRequestDeletePlayer,
+  onRequestDeleteSelected,
+  onRequestDeleteAll,
 }: {
   club: ClubData;
   q: string;
   pf: string;
   mode: 'cards' | 'table' | 'boxes';
+  selectedIds: number[];
+  onChangeSelectedIds: (ids: number[]) => void;
   onSearchChange: (q: string) => void;
   onFilterChange: (pf: string) => void;
   onChangeMode: (mode: 'cards' | 'table' | 'boxes') => void;
   onOpenAddPlayer: () => void;
   onOpenProfile: (id: number) => void;
+  onRequestDeletePlayer: (player: Player) => void;
+  onRequestDeleteSelected: (ids: number[]) => void;
+  onRequestDeleteAll: () => void;
 }) {
   const list = [...club.players]
     .filter(
@@ -274,6 +285,32 @@ export function CaptainPlayersPage({
         p.n.toLowerCase().includes(q.toLowerCase())
     )
     .sort((a, b) => a.n.localeCompare(b.n, undefined, { sensitivity: 'base' }));
+
+  const validSelected = selectedIds.filter((id) =>
+    club.players.some((p) => p.id === id)
+  );
+  const selectedSet = new Set(validSelected);
+  const allVisibleSelected =
+    list.length > 0 && list.every((p) => selectedSet.has(p.id));
+
+  const toggleSelect = (id: number) => {
+    if (selectedSet.has(id)) {
+      onChangeSelectedIds(validSelected.filter((x) => x !== id));
+    } else {
+      onChangeSelectedIds([...validSelected, id]);
+    }
+  };
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(list.map((p) => p.id));
+      onChangeSelectedIds(validSelected.filter((id) => !visibleSet.has(id)));
+    } else {
+      const merged = new Set(validSelected);
+      for (const p of list) merged.add(p.id);
+      onChangeSelectedIds(Array.from(merged));
+    }
+  };
 
   const getPaymentBadge = (playerId: number) => {
     const paid = getPlayerPaidTotal(club, playerId);
@@ -323,7 +360,63 @@ export function CaptainPlayersPage({
         <button className="btn sm" type="button" onClick={onOpenAddPlayer}>
           + Add player
         </button>
+        {club.players.length > 0 ? (
+          <button
+            className="btn ghost sm"
+            type="button"
+            style={{ color: 'var(--red)', borderColor: 'var(--red)' }}
+            onClick={onRequestDeleteAll}
+          >
+            Delete all
+          </button>
+        ) : null}
       </div>
+
+      {club.players.length > 0 ? (
+        <div
+          style={{
+            display: 'flex',
+            gap: 8,
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            marginBottom: 12,
+          }}
+        >
+          {list.length > 0 ? (
+            <button
+              className="btn ghost sm"
+              type="button"
+              onClick={toggleSelectAllVisible}
+            >
+              {allVisibleSelected
+                ? `Deselect visible (${list.length})`
+                : `Select visible (${list.length})`}
+            </button>
+          ) : null}
+          {validSelected.length > 0 ? (
+            <>
+              <button
+                className="btn red sm"
+                type="button"
+                onClick={() => onRequestDeleteSelected(validSelected)}
+              >
+                Delete selected ({validSelected.length})
+              </button>
+              <button
+                className="btn ghost sm"
+                type="button"
+                onClick={() => onChangeSelectedIds([])}
+              >
+                Clear selection
+              </button>
+            </>
+          ) : (
+            <span className="mut">
+              Check players to delete selected, or click a player to edit or delete individually.
+            </span>
+          )}
+        </div>
+      ) : null}
 
       {list.length === 0 ? (
         <div className="card">
@@ -342,20 +435,30 @@ export function CaptainPlayersPage({
                 <span className="pill a">{unassigned.length}</span>
               </h3>
               <div className="grid g4">
-                {unassigned.map((p) => (
-                  <div
-                    key={p.id}
-                    className="row"
-                    style={{ cursor: 'pointer' }}
-                    onClick={() => onOpenProfile(p.id)}
-                  >
-                    <Avatar player={p} />
-                    <div>
-                      <b>{p.n}</b>
-                      <div className="mut">{p.pos} · Tap to assign</div>
+                {unassigned.map((p) => {
+                  const checked = selectedSet.has(p.id);
+                  return (
+                    <div
+                      key={p.id}
+                      className="row"
+                      style={{ cursor: 'pointer' }}
+                      onClick={() => onOpenProfile(p.id)}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        style={{ width: 'auto', margin: 0, cursor: 'pointer' }}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={() => toggleSelect(p.id)}
+                      />
+                      <Avatar player={p} />
+                      <div>
+                        <b>{p.n}</b>
+                        <div className="mut">{p.pos} · Tap to assign</div>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           ) : null}
@@ -401,18 +504,39 @@ export function CaptainPlayersPage({
                             </span>
                           </div>
                           {members.length ? (
-                            members.map((p) => (
-                              <div
-                                key={p.id}
-                                className="row"
-                                style={{ cursor: 'pointer' }}
-                                onClick={() => onOpenProfile(p.id)}
-                              >
-                                <Avatar player={p} />
-                                <div>{p.n}</div>
-                                <span className="mut">Edit</span>
-                              </div>
-                            ))
+                            members.map((p) => {
+                              const checked = selectedSet.has(p.id);
+                              return (
+                                <div
+                                  key={p.id}
+                                  className="row"
+                                  style={{ cursor: 'pointer' }}
+                                  onClick={() => onOpenProfile(p.id)}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    style={{ width: 'auto', margin: 0, cursor: 'pointer' }}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={() => toggleSelect(p.id)}
+                                  />
+                                  <Avatar player={p} />
+                                  <div>{p.n}</div>
+                                  <button
+                                    className="btn ghost sm"
+                                    type="button"
+                                    style={{ color: 'var(--red)', padding: '3px 7px' }}
+                                    title={`Delete ${p.n}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRequestDeletePlayer(p);
+                                    }}
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              );
+                            })
                           ) : (
                             <p className="mut">No matching players in this box.</p>
                           )}
@@ -431,13 +555,46 @@ export function CaptainPlayersPage({
             const pct = getPlayerAttendancePct(club, p.id);
             const badge = getPaymentBadge(p.id);
             const boxName = getBoxName(club.comparisonBoxes, p.boxId);
+            const checked = selectedSet.has(p.id);
             return (
               <div
                 key={p.id}
                 className="card h"
-                style={{ textAlign: 'center' }}
+                style={{
+                  textAlign: 'center',
+                  borderColor: checked ? 'var(--g)' : undefined,
+                }}
                 onClick={() => onOpenProfile(p.id)}
               >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 4,
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    aria-label={`Select ${p.n}`}
+                    style={{ width: 'auto', margin: 0, cursor: 'pointer' }}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleSelect(p.id)}
+                  />
+                  <button
+                    className="btn ghost sm"
+                    type="button"
+                    style={{ color: 'var(--red)', padding: '2px 7px' }}
+                    title={`Delete ${p.n}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRequestDeletePlayer(p);
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
                 <div style={{ display: 'grid', placeItems: 'center' }}>
                   <Avatar player={p} />
                 </div>
@@ -458,6 +615,15 @@ export function CaptainPlayersPage({
           <table>
             <thead>
               <tr>
+                <th style={{ width: 32 }}>
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    aria-label="Select all visible players"
+                    style={{ width: 'auto', margin: 0, cursor: 'pointer' }}
+                    onChange={toggleSelectAllVisible}
+                  />
+                </th>
                 <th>Player</th>
                 <th>Position</th>
                 <th>Comparison box</th>
@@ -471,28 +637,51 @@ export function CaptainPlayersPage({
                 const pct = getPlayerAttendancePct(club, p.id);
                 const badge = getPaymentBadge(p.id);
                 const boxName = getBoxName(club.comparisonBoxes, p.boxId);
+                const checked = selectedSet.has(p.id);
                 return (
                   <tr
                     key={p.id}
                     style={{ cursor: 'pointer' }}
                     onClick={() => onOpenProfile(p.id)}
                   >
+                    <td onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        aria-label={`Select ${p.n}`}
+                        style={{ width: 'auto', margin: 0, cursor: 'pointer' }}
+                        onChange={() => toggleSelect(p.id)}
+                      />
+                    </td>
                     <td>{p.n}</td>
                     <td>{p.pos}</td>
                     <td>{boxName}</td>
                     <td>{pct === null ? '–' : `${pct}%`}</td>
                     <td>{badge.label}</td>
                     <td>
-                      <button
-                        className="btn ghost sm"
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onOpenProfile(p.id);
-                        }}
-                      >
-                        Edit
-                      </button>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          className="btn ghost sm"
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenProfile(p.id);
+                          }}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          className="btn ghost sm"
+                          type="button"
+                          style={{ color: 'var(--red)', borderColor: 'var(--red)' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRequestDeletePlayer(p);
+                          }}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 );

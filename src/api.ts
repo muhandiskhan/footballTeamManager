@@ -167,6 +167,17 @@ export const api = {
       token,
       body,
     }),
+  deletePlayer: (token: string, id: number) =>
+    apiRequest<ClubData>(`/api/club/players/${id}`, {
+      method: 'DELETE',
+      token,
+    }),
+  deletePlayers: (token: string, body: { ids?: number[]; all?: boolean }) =>
+    apiRequest<ClubData>('/api/club/players/delete', {
+      method: 'POST',
+      token,
+      body,
+    }),
   setAttendance: (
     token: string,
     body: { date: string; playerId: number; code: AttendanceCode }

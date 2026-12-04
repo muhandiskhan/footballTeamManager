@@ -15,7 +15,10 @@ export default function handler(req: Request, res: Response) {
     params.delete('__vpath');
     const cleanQuery = params.toString();
     const targetPath =
-      pathname === '/api' || pathname === '/'
+      pathname === '/api' ||
+      pathname === '/api/' ||
+      pathname === '/api/index' ||
+      pathname === '/'
         ? `/api/${vpath.replace(/^\/+/, '')}`
         : pathname;
     req.url = cleanQuery ? `${targetPath}?${cleanQuery}` : targetPath;

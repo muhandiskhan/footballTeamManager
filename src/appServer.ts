@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import dotenv from 'dotenv';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { getPool } from './db.ts';
+import { ensureSchema, formatDatabaseError, getPool } from './db.ts';
 import {
   generateStrictFairTeams,
   validateTeamsPayloadForSave,
@@ -28,8 +27,6 @@ import type {
   Punishment,
   Role,
 } from './types.ts';
-
-dotenv.config({ path: ['.env.local', '.env'] });
 
 interface DbUserRow {
   id: string;
@@ -166,12 +163,17 @@ function asyncRoute(
   fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>
 ) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    Promise.resolve(fn(req, res, next)).catch((err) => {
-      console.error('API route error:', err);
-      if (!res.headersSent) {
-        res.status(500).json({ error: 'Database request failed.' });
-      }
-    });
+    Promise.resolve()
+      .then(async () => {
+        await ensureSchema();
+        await fn(req, res, next);
+      })
+      .catch((err) => {
+        console.error('API route error:', err);
+        if (!res.headersSent) {
+          res.status(500).json({ error: formatDatabaseError(err) });
+        }
+      });
   };
 }
 
@@ -659,6 +661,15 @@ async function buildClubData(clubId: string): Promise<ClubData> {
 export function createApiApp() {
   const app = express();
   app.use(express.json({ limit: '5mb' }));
+
+  app.get(
+    '/api/health',
+    asyncRoute(async (_req, res) => {
+      const pool = getPool();
+      await pool.query('SELECT 1');
+      res.json({ ok: true, db: 'connected' });
+    })
+  );
 
   app.get(
     '/api/auth/status',
@@ -1436,6 +1447,155 @@ export function createApiApp() {
         clubId,
       ]);
       res.json(await buildClubData(clubId));
+    })
+  );
+
+  app.delete(
+    '/api/club/players/:id',
+    authenticate,
+    requireRole('cap'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const clubId = await getActiveCaptainClubId(req, res);
+      if (!clubId) return;
+      const playerId = Number(req.params.id);
+      if (!Number.isInteger(playerId) || playerId <= 0) {
+        res.status(400).json({ error: 'Invalid player ID.' });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const deleted = await client.query<{ id: number }>(
+          `DELETE FROM players WHERE club_id = $1 AND id = $2 RETURNING id`,
+          [clubId, playerId]
+        );
+        if (deleted.rows.length === 0) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Player not found.' });
+          return;
+        }
+        await client.query(
+          `DELETE FROM payments WHERE club_id = $1 AND player_id = $2`,
+          [clubId, playerId]
+        );
+        await client.query(
+          `DELETE FROM punishments WHERE club_id = $1 AND player_id = $2`,
+          [clubId, playerId]
+        );
+        await client.query(
+          `UPDATE attendance_sessions
+           SET records = records - $2::text
+           WHERE club_id = $1 AND records ? $2::text`,
+          [clubId, String(playerId)]
+        );
+        await client.query(
+          `UPDATE clubs SET last_active_at = NOW() WHERE id = $1`,
+          [clubId]
+        );
+        await client.query('COMMIT');
+        res.json(await buildClubData(clubId));
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    })
+  );
+
+  app.post(
+    '/api/club/players/delete',
+    authenticate,
+    requireRole('cap'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const clubId = await getActiveCaptainClubId(req, res);
+      if (!clubId) return;
+      const deleteAll = req.body?.all === true;
+      const rawIds: unknown[] = Array.isArray(req.body?.ids) ? req.body.ids : [];
+      const ids: number[] = Array.from(
+        new Set(
+          rawIds
+            .map((v) => Number(v))
+            .filter((n): n is number => Number.isInteger(n) && n > 0)
+        )
+      );
+
+      if (!deleteAll && ids.length === 0) {
+        res
+          .status(400)
+          .json({ error: 'Select at least one player to delete.' });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        if (deleteAll) {
+          const allPlayers = await client.query<{ id: number }>(
+            `SELECT id FROM players WHERE club_id = $1`,
+            [clubId]
+          );
+          if (allPlayers.rows.length === 0) {
+            await client.query('ROLLBACK');
+            res.status(400).json({ error: 'No players to delete.' });
+            return;
+          }
+          await client.query(`DELETE FROM players WHERE club_id = $1`, [clubId]);
+          await client.query(`DELETE FROM payments WHERE club_id = $1`, [clubId]);
+          await client.query(`DELETE FROM punishments WHERE club_id = $1`, [
+            clubId,
+          ]);
+          await client.query(
+            `DELETE FROM attendance_sessions WHERE club_id = $1`,
+            [clubId]
+          );
+        } else {
+          const deleted = await client.query<{ id: number }>(
+            `DELETE FROM players
+             WHERE club_id = $1 AND id = ANY($2::int[])
+             RETURNING id`,
+            [clubId, ids]
+          );
+          if (deleted.rows.length === 0) {
+            await client.query('ROLLBACK');
+            res
+              .status(404)
+              .json({ error: 'No matching players found to delete.' });
+            return;
+          }
+          const deletedIds = deleted.rows.map((r) => r.id);
+          const deletedKeys = deletedIds.map((id) => String(id));
+          await client.query(
+            `DELETE FROM payments WHERE club_id = $1 AND player_id = ANY($2::int[])`,
+            [clubId, deletedIds]
+          );
+          await client.query(
+            `DELETE FROM punishments WHERE club_id = $1 AND player_id = ANY($2::int[])`,
+            [clubId, deletedIds]
+          );
+          await client.query(
+            `UPDATE attendance_sessions
+             SET records = records - $2::text[]
+             WHERE club_id = $1`,
+            [clubId, deletedKeys]
+          );
+        }
+
+        await client.query(
+          `UPDATE clubs SET last_active_at = NOW() WHERE id = $1`,
+          [clubId]
+        );
+        await client.query('COMMIT');
+        res.json(await buildClubData(clubId));
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
     })
   );
 

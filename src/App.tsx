@@ -19,6 +19,7 @@ import {
   AddPlayerModal,
   AddPunishmentModal,
   ClubModal,
+  ConfirmDeletePlayersModal,
   CreateMatchModal,
   NotificationsModal,
   PlayerProfileModal,
@@ -51,6 +52,7 @@ import type {
   MatchItem,
   PeriodKey,
   PlatformOverview,
+  Player,
   TeamKey,
   Theme,
 } from './types';
@@ -62,6 +64,9 @@ type ActiveModal =
   | { type: 'resetCaptainPw'; userId: string; captainName: string }
   | { type: 'addPlayer' }
   | { type: 'playerProfile'; id: number }
+  | { type: 'confirmDeleteSinglePlayer'; player: Player }
+  | { type: 'confirmDeleteSelectedPlayers'; ids: number[] }
+  | { type: 'confirmDeleteAllPlayers' }
   | { type: 'addBackup' }
   | { type: 'recordPayment'; playerId: number; defaultAmount: number }
   | { type: 'addExpense' }
@@ -106,6 +111,7 @@ export default function App() {
   const [teams, setTeams] = useState<GeneratedTeams | null>(null);
   const [generating, setGenerating] = useState(false);
   const [generationErrors, setGenerationErrors] = useState<string[]>([]);
+  const [selectedPlayerIds, setSelectedPlayerIds] = useState<number[]>([]);
 
   const [modal, setModal] = useState<ActiveModal>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -214,6 +220,7 @@ export default function App() {
     setClub(null);
     setTeams(null);
     setSelectedChipId(null);
+    setSelectedPlayerIds([]);
     setMore(false);
   };
 
@@ -345,11 +352,22 @@ export default function App() {
             q={q}
             pf={pf}
             mode={mode}
+            selectedIds={selectedPlayerIds}
+            onChangeSelectedIds={setSelectedPlayerIds}
             onSearchChange={setQ}
             onFilterChange={setPf}
             onChangeMode={setMode}
             onOpenAddPlayer={() => setModal({ type: 'addPlayer' })}
             onOpenProfile={(id) => setModal({ type: 'playerProfile', id })}
+            onRequestDeletePlayer={(player) =>
+              setModal({ type: 'confirmDeleteSinglePlayer', player })
+            }
+            onRequestDeleteSelected={(ids) =>
+              setModal({ type: 'confirmDeleteSelectedPlayers', ids })
+            }
+            onRequestDeleteAll={() =>
+              setModal({ type: 'confirmDeleteAllPlayers' })
+            }
           />
         );
       case 'att':
@@ -810,10 +828,83 @@ export default function App() {
                 setModal(null);
                 showToast('Player saved');
               }}
+              onDelete={async () => {
+                const updated = await api.deletePlayer(token, targetPlayer.id);
+                setClub(updated);
+                setSelectedPlayerIds((prev) =>
+                  prev.filter((id) => id !== targetPlayer.id)
+                );
+                setTeams(null);
+                setSelectedChipId(null);
+                setGenerationErrors([]);
+                setModal(null);
+                showToast(`Deleted ${targetPlayer.n}`);
+              }}
               onClose={() => setModal(null)}
             />
           );
         })()}
+
+      {modal?.type === 'confirmDeleteSinglePlayer' && club && (
+        <ConfirmDeletePlayersModal
+          title={`Delete ${modal.player.n}?`}
+          message={`This will permanently remove ${modal.player.n} along with their attendance, payment, and discipline records from ${club.name}.`}
+          confirmLabel="Delete player"
+          onConfirm={async () => {
+            const deletedId = modal.player.id;
+            const deletedName = modal.player.n;
+            const updated = await api.deletePlayer(token, deletedId);
+            setClub(updated);
+            setSelectedPlayerIds((prev) => prev.filter((id) => id !== deletedId));
+            setTeams(null);
+            setSelectedChipId(null);
+            setGenerationErrors([]);
+            setModal(null);
+            showToast(`Deleted ${deletedName}`);
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'confirmDeleteSelectedPlayers' && club && (
+        <ConfirmDeletePlayersModal
+          title={`Delete ${modal.ids.length} selected player(s)?`}
+          message={`This will permanently remove ${modal.ids.length} selected player(s) along with their attendance, payment, and discipline records from ${club.name}.`}
+          confirmLabel={`Delete ${modal.ids.length} player(s)`}
+          onConfirm={async () => {
+            const count = modal.ids.length;
+            const updated = await api.deletePlayers(token, { ids: modal.ids });
+            setClub(updated);
+            setSelectedPlayerIds([]);
+            setTeams(null);
+            setSelectedChipId(null);
+            setGenerationErrors([]);
+            setModal(null);
+            showToast(`Deleted ${count} player(s)`);
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'confirmDeleteAllPlayers' && club && (
+        <ConfirmDeletePlayersModal
+          title={`Delete all ${club.players.length} players?`}
+          message={`This will permanently remove every regular player (${club.players.length}) along with their attendance, payment, and discipline records from ${club.name}. This cannot be undone.`}
+          confirmLabel={`Delete all (${club.players.length})`}
+          onConfirm={async () => {
+            const total = club.players.length;
+            const updated = await api.deletePlayers(token, { all: true });
+            setClub(updated);
+            setSelectedPlayerIds([]);
+            setTeams(null);
+            setSelectedChipId(null);
+            setGenerationErrors([]);
+            setModal(null);
+            showToast(`Deleted all ${total} player(s)`);
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
 
       {modal?.type === 'addBackup' && club && (
         <AddBackupModal
