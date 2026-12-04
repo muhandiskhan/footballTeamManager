@@ -397,9 +397,9 @@ export default function App() {
             generating={generating}
             generationErrors={generationErrors}
             onSelectChip={setSelectedChipId}
-            onMoveChip={async (bx) => {
-              if (selectedChipId === null) return;
-              const targetId = selectedChipId;
+            onMoveChip={async (bx, playerIdOverride) => {
+              const targetId = playerIdOverride ?? selectedChipId;
+              if (targetId === null) return;
               setSelectedChipId(null);
               setTeams(null);
               setGenerationErrors([]);

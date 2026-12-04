@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   exportTeamImage,
   getBoxName,
@@ -83,7 +83,7 @@ export function TeamGeneratorPage({
   generating: boolean;
   generationErrors: string[];
   onSelectChip: (id: number | null) => void;
-  onMoveChip: (boxId: string | 'abs') => Promise<void>;
+  onMoveChip: (boxId: string | 'abs', playerId?: number) => Promise<void>;
   onCreateBox: (name: string, pos: Position) => Promise<void>;
   onRenameBox: (boxId: string, name: string, pos: Position) => Promise<void>;
   onDeleteBox: (boxId: string) => Promise<void>;
@@ -97,6 +97,12 @@ export function TeamGeneratorPage({
   onToast: (msg: string) => void;
 }) {
   const [dragOver, setDragOver] = useState<string | null>(null);
+  const [activeDrag, setActiveDrag] = useState<{
+    player: AnyPlayer;
+    x: number;
+    y: number;
+    isTouch: boolean;
+  } | null>(null);
   const [newBoxName, setNewBoxName] = useState('');
   const [newBoxPos, setNewBoxPos] = useState<Position>('Defender');
   const [creatingBox, setCreatingBox] = useState(false);
@@ -108,6 +114,368 @@ export function TeamGeneratorPage({
   const [savingBoxId, setSavingBoxId] = useState<string | null>(null);
 
   const resRef = useRef<HTMLDivElement | null>(null);
+  const boxesContainerRef = useRef<HTMLDivElement | null>(null);
+  const ghostRef = useRef<HTMLSpanElement | null>(null);
+  const onMoveChipRef = useRef(onMoveChip);
+  onMoveChipRef.current = onMoveChip;
+
+  const suppressClickUntilRef = useRef(0);
+  const dragSessionRef = useRef<{
+    pointerId: number;
+    isTouch: boolean;
+    sourceEl: HTMLElement;
+    player: AnyPlayer;
+    sourceBox: string | 'abs' | null;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    started: boolean;
+    dropTarget: string | 'abs' | null;
+    scrollTarget: Window | HTMLElement;
+    scrollCarryY: number;
+    rafId: number | null;
+    lastTime: number;
+    detachListeners: (() => void) | null;
+  } | null>(null);
+
+  const formatGhostTransform = useCallback(
+    (x: number, y: number, isTouch: boolean) =>
+      `translate3d(${x}px, ${y}px, 0) translate(-50%, ${isTouch ? '-115%' : '-65%'}) scale(1.06)`,
+    []
+  );
+
+  const findScrollContainer = useCallback((el: HTMLElement | null): Window | HTMLElement => {
+    let cur = el?.parentElement || null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      const style = window.getComputedStyle(cur);
+      const oy = style.overflowY;
+      if (
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        cur.scrollHeight > cur.clientHeight + 2
+      ) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return window;
+  }, []);
+
+  const findDropBoxAt = useCallback((x: number, y: number): string | null => {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    const els = document.elementsFromPoint(x, y);
+    for (const el of els) {
+      const target = (el as HTMLElement).closest?.('[data-drop-box]') as HTMLElement | null;
+      if (target?.dataset.dropBox) {
+        return target.dataset.dropBox;
+      }
+    }
+    return null;
+  }, []);
+
+  const computeAutoScrollSpeed = useCallback(
+    (y: number, scrollTarget: Window | HTMLElement, isTouch: boolean): number => {
+      let topBound = 0;
+      let bottomBound = window.innerHeight;
+
+      if (scrollTarget === window) {
+        const vv = window.visualViewport;
+        const viewTop = vv ? vv.offsetTop : 0;
+        const viewBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+        const bnEl = document.querySelector('.bn') as HTMLElement | null;
+        const bnRect = bnEl ? bnEl.getBoundingClientRect() : null;
+        const navTop =
+          bnRect && bnRect.height > 0 && bnRect.top > viewTop + 120
+            ? bnRect.top
+            : viewBottom;
+        topBound = viewTop;
+        bottomBound = Math.min(viewBottom, navTop);
+      } else {
+        const rect = (scrollTarget as HTMLElement).getBoundingClientRect();
+        topBound = Math.max(0, rect.top);
+        bottomBound = Math.min(window.innerHeight, rect.bottom);
+      }
+
+      const viewH = Math.max(200, bottomBound - topBound);
+      const topZone = isTouch
+        ? Math.min(115, Math.round(viewH * 0.19))
+        : Math.min(105, Math.round(viewH * 0.16));
+      const bottomZone = isTouch
+        ? Math.min(130, Math.round(viewH * 0.22))
+        : Math.min(115, Math.round(viewH * 0.17));
+
+      if (y < topBound + topZone) {
+        const ratio = Math.min(1, Math.max(0, (topBound + topZone - y) / topZone));
+        return -(5 + 17 * ratio * ratio);
+      }
+      if (y > bottomBound - bottomZone) {
+        const ratio = Math.min(1, Math.max(0, (y - (bottomBound - bottomZone)) / bottomZone));
+        return 5 + 17 * ratio * ratio;
+      }
+      return 0;
+    },
+    []
+  );
+
+  const scrollSessionBy = useCallback(
+    (
+      session: { scrollTarget: Window | HTMLElement; scrollCarryY: number },
+      deltaY: number
+    ) => {
+      const { scrollTarget } = session;
+      if (scrollTarget === window) {
+        const root = document.scrollingElement || document.documentElement;
+        const viewH = window.visualViewport?.height || window.innerHeight;
+        const maxScroll = Math.max(0, root.scrollHeight - viewH);
+        if (
+          (deltaY < 0 && root.scrollTop <= 0) ||
+          (deltaY > 0 && root.scrollTop >= maxScroll - 1)
+        ) {
+          session.scrollCarryY = 0;
+          return;
+        }
+        session.scrollCarryY += deltaY;
+        const step = Math.trunc(session.scrollCarryY);
+        session.scrollCarryY -= step;
+        if (step !== 0) {
+          const beforeY = window.scrollY;
+          window.scrollBy(0, step);
+          if (window.scrollY === beforeY) {
+            root.scrollTop += step;
+          }
+        }
+      } else {
+        const el = scrollTarget as HTMLElement;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (
+          (deltaY < 0 && el.scrollTop <= 0) ||
+          (deltaY > 0 && el.scrollTop >= maxScroll - 1)
+        ) {
+          session.scrollCarryY = 0;
+          return;
+        }
+        session.scrollCarryY += deltaY;
+        const step = Math.trunc(session.scrollCarryY);
+        session.scrollCarryY -= step;
+        if (step !== 0) {
+          el.scrollTop += step;
+        }
+      }
+    },
+    []
+  );
+
+  const cleanupDragGlobals = useCallback(() => {
+    const session = dragSessionRef.current;
+    dragSessionRef.current = null;
+    if (session) {
+      if (session.rafId !== null) {
+        window.cancelAnimationFrame(session.rafId);
+      }
+      if (session.detachListeners) {
+        session.detachListeners();
+        session.detachListeners = null;
+      }
+      try {
+        if (session.sourceEl.hasPointerCapture?.(session.pointerId)) {
+          session.sourceEl.releasePointerCapture(session.pointerId);
+        }
+      } catch {
+        // Ignore if element is no longer capturing
+      }
+    }
+    document.documentElement.classList.remove('dragging-player', 'dragging-touch-lock');
+    document.body.classList.remove('dragging-player', 'dragging-touch-lock');
+    setDragOver(null);
+    setActiveDrag(null);
+  }, []);
+
+  const finishDrag = useCallback(
+    (e?: PointerEvent, commitDrop = false) => {
+      const session = dragSessionRef.current;
+      if (!session) return;
+      if (e && e.pointerId !== session.pointerId) return;
+
+      const finalX = e ? e.clientX : session.x;
+      const finalY = e ? e.clientY : session.y;
+      const wasStarted = session.started;
+      const targetBox = wasStarted ? findDropBoxAt(finalX, finalY) : null;
+      const sourceBox = session.sourceBox;
+      const draggedPlayerId = session.player.id;
+
+      cleanupDragGlobals();
+
+      if (wasStarted) {
+        suppressClickUntilRef.current = Date.now() + 350;
+        if (commitDrop && targetBox && targetBox !== sourceBox) {
+          void onMoveChipRef.current(targetBox, draggedPlayerId);
+        }
+      }
+    },
+    [cleanupDragGlobals, findDropBoxAt]
+  );
+
+  useEffect(() => {
+    return () => {
+      cleanupDragGlobals();
+    };
+  }, [cleanupDragGlobals]);
+
+  const startChipPointerDrag = (
+    e: React.PointerEvent<HTMLSpanElement>,
+    player: AnyPlayer,
+    sourceBox: string | 'abs' | null
+  ) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (dragSessionRef.current) {
+      cleanupDragGlobals();
+    }
+
+    const sourceEl = e.currentTarget;
+    const isTouch = e.pointerType !== 'mouse';
+    const dragThreshold = isTouch ? 8 : 6;
+
+    try {
+      sourceEl.setPointerCapture(e.pointerId);
+    } catch {
+      // Fallback to window listeners if capture is unavailable
+    }
+
+    if (isTouch) {
+      document.documentElement.classList.add('dragging-touch-lock');
+      document.body.classList.add('dragging-touch-lock');
+    }
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      const session = dragSessionRef.current;
+      if (!session || ev.pointerId !== session.pointerId) return;
+
+      session.x = ev.clientX;
+      session.y = ev.clientY;
+
+      if (!session.started) {
+        const dist = Math.hypot(ev.clientX - session.startX, ev.clientY - session.startY);
+        if (dist < dragThreshold) return;
+        session.started = true;
+        document.documentElement.classList.add('dragging-player');
+        document.body.classList.add('dragging-player');
+        setActiveDrag({
+          player: session.player,
+          x: ev.clientX,
+          y: ev.clientY,
+          isTouch: session.isTouch,
+        });
+      }
+
+      if (ev.cancelable) ev.preventDefault();
+
+      if (ghostRef.current) {
+        ghostRef.current.style.transform = formatGhostTransform(
+          ev.clientX,
+          ev.clientY,
+          session.isTouch
+        );
+      }
+
+      const hit = findDropBoxAt(ev.clientX, ev.clientY);
+      if (hit !== session.dropTarget) {
+        session.dropTarget = hit;
+        setDragOver(hit);
+      }
+
+      const speed = computeAutoScrollSpeed(ev.clientY, session.scrollTarget, session.isTouch);
+      if (speed !== 0 && session.rafId === null) {
+        session.lastTime = performance.now();
+        const tick = (now: number) => {
+          const cur = dragSessionRef.current;
+          if (!cur || !cur.started) return;
+          const dt = Math.min(32, Math.max(8, now - cur.lastTime));
+          cur.lastTime = now;
+
+          const curSpeed = computeAutoScrollSpeed(cur.y, cur.scrollTarget, cur.isTouch);
+          if (curSpeed === 0) {
+            cur.rafId = null;
+            return;
+          }
+          scrollSessionBy(cur, curSpeed * (dt / 16.67));
+
+          const nextHit = findDropBoxAt(cur.x, cur.y);
+          if (nextHit !== cur.dropTarget) {
+            cur.dropTarget = nextHit;
+            setDragOver(nextHit);
+          }
+          cur.rafId = window.requestAnimationFrame(tick);
+        };
+        session.rafId = window.requestAnimationFrame(tick);
+      } else if (speed === 0 && session.rafId !== null) {
+        window.cancelAnimationFrame(session.rafId);
+        session.rafId = null;
+      }
+    };
+
+    const handleTouchMove = (ev: TouchEvent) => {
+      if (dragSessionRef.current && ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    const handlePreventDefault = (ev: Event) => {
+      if (dragSessionRef.current && ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    const handlePointerUp = (ev: PointerEvent) => finishDrag(ev, true);
+    const handlePointerCancel = (ev: PointerEvent) => finishDrag(ev, false);
+    const handleBlur = () => finishDrag(undefined, false);
+    const handleVisibilityChange = () => {
+      if (document.hidden) finishDrag(undefined, false);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('touchmove', handleTouchMove, { passive: false });
+    window.addEventListener('contextmenu', handlePreventDefault);
+    window.addEventListener('selectstart', handlePreventDefault);
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    dragSessionRef.current = {
+      pointerId: e.pointerId,
+      isTouch,
+      sourceEl,
+      player,
+      sourceBox,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      started: false,
+      dropTarget: null,
+      scrollTarget: findScrollContainer(boxesContainerRef.current),
+      scrollCarryY: 0,
+      rafId: null,
+      lastTime: performance.now(),
+      detachListeners: () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('pointercancel', handlePointerCancel);
+        window.removeEventListener('touchmove', handleTouchMove);
+        window.removeEventListener('contextmenu', handlePreventDefault);
+        window.removeEventListener('selectstart', handlePreventDefault);
+        window.removeEventListener('blur', handleBlur);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      },
+    };
+  };
+
+  const handleChipLostPointerCapture = (e: React.PointerEvent<HTMLSpanElement>) => {
+    const session = dragSessionRef.current;
+    if (session && session.pointerId === e.pointerId) {
+      finishDrag(undefined, false);
+    }
+  };
 
   const pt = getGeneratorParticipants(club, sessionDate);
   const n = pt.length;
@@ -247,7 +615,7 @@ export function TeamGeneratorPage({
         ))}
       </div>
 
-      <div className="card" style={{ marginBottom: 14 }}>
+      <div ref={boxesContainerRef} className="card" style={{ marginBottom: 14 }}>
         <div
           style={{
             display: 'flex',
@@ -317,21 +685,30 @@ export function TeamGeneratorPage({
               <span className="pill a">{unassignedParticipants.length}</span>
             </b>
             <div className="box" style={{ borderColor: 'var(--amb)', minHeight: 72 }}>
-              {unassignedParticipants.map((p) => (
-                <span
-                  key={p.id}
-                  className={`chip ${selectedChipId === p.id ? 'sel' : ''}`}
-                  draggable
-                  onDragStart={() => onSelectChip(p.id)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectChip(selectedChipId === p.id ? null : p.id);
-                  }}
-                >
-                  <Avatar player={p} />
-                  {p.n} ({p.pos.slice(0, 3)})
-                </span>
-              ))}
+              {unassignedParticipants.map((p) => {
+                const isDraggingThis = activeDrag?.player.id === p.id;
+                return (
+                  <span
+                    key={p.id}
+                    draggable={false}
+                    className={`chip ${selectedChipId === p.id ? 'sel' : ''} ${
+                      isDraggingThis ? 'dragging-src' : ''
+                    }`}
+                    onDragStart={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onPointerDown={(e) => startChipPointerDrag(e, p, null)}
+                    onLostPointerCapture={handleChipLostPointerCapture}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      onSelectChip(selectedChipId === p.id ? null : p.id);
+                    }}
+                  >
+                    <Avatar player={p} />
+                    {p.n} ({p.pos.slice(0, 3)})
+                  </span>
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -389,7 +766,7 @@ export function TeamGeneratorPage({
                       const isEditing = editingBoxId === b.id;
 
                       return (
-                        <div key={b.id}>
+                        <div key={b.id} data-drop-box={b.id}>
                           {isEditing ? (
                             <div
                               style={{
@@ -476,7 +853,9 @@ export function TeamGeneratorPage({
                             className={`box ${dragOver === b.id ? 'ov' : ''}`}
                             style={{
                               borderColor:
-                                info?.status === 'ready'
+                                dragOver === b.id
+                                  ? 'var(--g)'
+                                  : info?.status === 'ready'
                                   ? 'var(--g2)'
                                   : info?.status === 'over'
                                   ? 'var(--red)'
@@ -484,33 +863,37 @@ export function TeamGeneratorPage({
                                   ? 'var(--amb)'
                                   : undefined,
                             }}
-                            onDragOver={(e) => {
-                              e.preventDefault();
-                              setDragOver(b.id);
-                            }}
-                            onDragLeave={() => setDragOver(null)}
-                            onDrop={(e) => {
-                              e.preventDefault();
-                              setDragOver(null);
-                              void onMoveChip(b.id);
+                            onClick={() => {
+                              if (selectedChipId !== null) {
+                                void onMoveChip(b.id);
+                              }
                             }}
                           >
                             {members.length ? (
-                              members.map((p) => (
-                                <span
-                                  key={p.id}
-                                  className={`chip ${selectedChipId === p.id ? 'sel' : ''}`}
-                                  draggable
-                                  onDragStart={() => onSelectChip(p.id)}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onSelectChip(selectedChipId === p.id ? null : p.id);
-                                  }}
-                                >
-                                  <Avatar player={p} />
-                                  {p.n}
-                                </span>
-                              ))
+                              members.map((p) => {
+                                const isDraggingThis = activeDrag?.player.id === p.id;
+                                return (
+                                  <span
+                                    key={p.id}
+                                    draggable={false}
+                                    className={`chip ${selectedChipId === p.id ? 'sel' : ''} ${
+                                      isDraggingThis ? 'dragging-src' : ''
+                                    }`}
+                                    onDragStart={(e) => e.preventDefault()}
+                                    onContextMenu={(e) => e.preventDefault()}
+                                    onPointerDown={(e) => startChipPointerDrag(e, p, b.id)}
+                                    onLostPointerCapture={handleChipLostPointerCapture}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (Date.now() < suppressClickUntilRef.current) return;
+                                      onSelectChip(selectedChipId === p.id ? null : p.id);
+                                    }}
+                                  >
+                                    <Avatar player={p} />
+                                    {p.n}
+                                  </span>
+                                );
+                              })
                             ) : (
                               <span className="mut">Drop or tap players here</span>
                             )}
@@ -525,7 +908,7 @@ export function TeamGeneratorPage({
           })}
         </div>
 
-        <div style={{ marginTop: 16 }}>
+        <div style={{ marginTop: 16 }} data-drop-box="abs">
           <b
             style={{ cursor: 'pointer' }}
             onClick={() => void onMoveChip('abs')}
@@ -534,34 +917,41 @@ export function TeamGeneratorPage({
           </b>
           <div
             className={`box ${dragOver === 'abs' ? 'ov' : ''}`}
-            style={{ borderColor: 'var(--red)', marginTop: 6 }}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOver('abs');
+            style={{
+              borderColor: dragOver === 'abs' ? 'var(--g)' : 'var(--red)',
+              marginTop: 6,
             }}
-            onDragLeave={() => setDragOver(null)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOver(null);
-              void onMoveChip('abs');
+            onClick={() => {
+              if (selectedChipId !== null) {
+                void onMoveChip('abs');
+              }
             }}
           >
             {absentPlayers.length ? (
-              absentPlayers.map((p) => (
-                <span
-                  key={p.id}
-                  className={`chip ${selectedChipId === p.id ? 'sel' : ''}`}
-                  draggable
-                  onDragStart={() => onSelectChip(p.id)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectChip(selectedChipId === p.id ? null : p.id);
-                  }}
-                >
-                  <Avatar player={p} />
-                  {p.n}
-                </span>
-              ))
+              absentPlayers.map((p) => {
+                const isDraggingThis = activeDrag?.player.id === p.id;
+                return (
+                  <span
+                    key={p.id}
+                    draggable={false}
+                    className={`chip ${selectedChipId === p.id ? 'sel' : ''} ${
+                      isDraggingThis ? 'dragging-src' : ''
+                    }`}
+                    onDragStart={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onPointerDown={(e) => startChipPointerDrag(e, p, 'abs')}
+                    onLostPointerCapture={handleChipLostPointerCapture}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (Date.now() < suppressClickUntilRef.current) return;
+                      onSelectChip(selectedChipId === p.id ? null : p.id);
+                    }}
+                  >
+                    <Avatar player={p} />
+                    {p.n}
+                  </span>
+                );
+              })
             ) : (
               <span className="mut">
                 Drop absent players here, then pick backups below.
@@ -570,6 +960,23 @@ export function TeamGeneratorPage({
           </div>
         </div>
       </div>
+
+      {activeDrag ? (
+        <span
+          ref={ghostRef}
+          className="chip chip-ghost"
+          style={{
+            transform: formatGhostTransform(
+              activeDrag.x,
+              activeDrag.y,
+              activeDrag.isTouch
+            ),
+          }}
+        >
+          <Avatar player={activeDrag.player} />
+          {activeDrag.player.n}
+        </span>
+      ) : null}
 
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>

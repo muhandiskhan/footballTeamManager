@@ -48,13 +48,6 @@ export function CaptainOverviewPage({
   ).length;
   const upcoming = club.matches.filter((m) => m.st === 'Upcoming');
 
-  const recentSessions = [...club.attendanceSessions].slice(0, 7).reverse();
-  const weeklyVals = recentSessions.map(
-    (s) =>
-      Object.values(s.records).filter((c) => c === 'P' || c === 'L').length
-  );
-  const weeklyLabs = recentSessions.map((s) => s.date.slice(5));
-
   const attendedList = club.players
     .map((p) => ({ p, pct: getPlayerAttendancePct(club, p.id) }))
     .filter((x): x is { p: typeof x.p; pct: number } => x.pct !== null)
@@ -108,7 +101,7 @@ export function CaptainOverviewPage({
         </div>
       </div>
 
-      <div className="grid g4">
+      <div className="grid g4 ov-stats">
         <StatCard
           label="Regular players"
           value={club.players.length}
@@ -184,16 +177,7 @@ export function CaptainOverviewPage({
         ))}
       </div>
 
-      <div className="grid g2" style={{ marginTop: 14 }}>
-        <div className="card">
-          <h3>Session attendance</h3>
-          <BarChart
-            vals={weeklyVals}
-            labs={weeklyLabs}
-            emptyText="No attendance sessions recorded yet."
-          />
-        </div>
-
+      <div className="grid g3" style={{ marginTop: 14 }}>
         <div className="card">
           <h3>Most attended</h3>
           {attendedList.length ? (
