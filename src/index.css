@@ -649,6 +649,22 @@ html.dragging-player {
   color: #fef3c7;
 }
 
+.pl.pl-swap-target {
+  z-index: 4;
+}
+
+.pl.pl-swap-target .av {
+  border-color: #25D366;
+  box-shadow: 0 0 0 4px #25D36699, 0 6px 16px #00000088;
+  transform: scale(1.12);
+  transition: transform .12s ease, box-shadow .12s ease;
+}
+
+.pl.pl-swap-target b {
+  background: #064e3be6;
+  color: #a7f3d0;
+}
+
 .pl-ghost {
   position: fixed;
   left: 0;

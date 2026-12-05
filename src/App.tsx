@@ -576,6 +576,28 @@ export default function App() {
               setActiveGenerationId(res.generationId);
               showToast(`Moved player to Team ${toTeam}`);
             }}
+            onConfirmTeamSwap={async (playerAId, teamA, playerBId, teamB) => {
+              let targetGenId = activeGenerationId;
+              if (!targetGenId && teams) {
+                const savedClub = await api.saveGeneration(token, teams);
+                setClub(savedClub);
+                targetGenId = savedClub.generations[0]?.id ?? null;
+                setActiveGenerationId(targetGenId);
+              }
+              if (!targetGenId) {
+                throw new Error('No active team generation found. Generate teams first.');
+              }
+              const res = await api.swapGenerationPlayers(token, targetGenId, {
+                playerAId,
+                teamA,
+                playerBId,
+                teamB,
+              });
+              setClub(res.club);
+              setTeams(res.teams);
+              setActiveGenerationId(res.generationId);
+              showToast(`Swapped players between Team ${teamA} and Team ${teamB}`);
+            }}
             onChangeCaptain={async (team: TeamKey, playerIdx: number) => {
               if (!teams) return;
               const picked = teams[team][playerIdx];

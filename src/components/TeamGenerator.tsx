@@ -18,7 +18,7 @@ import type {
   Position,
   TeamKey,
 } from '../types';
-import { ConfirmTeamTransferModal } from './Modals';
+import { ConfirmTeamSwapModal, ConfirmTeamTransferModal } from './Modals';
 import { Avatar } from './SharedUI';
 
 function PitchView({
@@ -26,7 +26,8 @@ function PitchView({
   list,
   captainId,
   draggingPlayerId,
-  pendingPlayerId,
+  pendingPlayerIds,
+  swapTargetPlayerId,
   onPlayerPointerDown,
   onPlayerLostCapture,
 }: {
@@ -34,7 +35,8 @@ function PitchView({
   list: AssignedTeamPlayer[];
   captainId: number | null;
   draggingPlayerId: number | null;
-  pendingPlayerId: number | null;
+  pendingPlayerIds: number[];
+  swapTargetPlayerId: number | null;
   onPlayerPointerDown: (
     e: React.PointerEvent<HTMLDivElement>,
     player: AssignedTeamPlayer,
@@ -70,7 +72,8 @@ function PitchView({
                 : rows[pos] - 8.5
               : rows[pos];
           const isDragging = draggingPlayerId === p.id;
-          const isPending = pendingPlayerId === p.id;
+          const isPending = pendingPlayerIds.includes(p.id);
+          const isSwapTarget = swapTargetPlayerId === p.id;
 
           return (
             <div
@@ -80,13 +83,13 @@ function PitchView({
               draggable={false}
               className={`pl ${isDragging ? 'dragging-src' : ''} ${
                 isPending ? 'pl-pending' : ''
-              }`}
+              } ${isSwapTarget ? 'pl-swap-target' : ''}`}
               style={{
                 left: `${((rowIndex + 1) / (rowLength + 1)) * 100}%`,
                 top: `${topPct}%`,
                 animationDelay: `${delay}s`,
               }}
-              title={`${p.n} (${p.pos}) · Drag to another team`}
+              title={`${p.n} (${p.pos}) · Drag onto a player in another team to swap, or onto open pitch to move`}
               onDragStart={(e) => e.preventDefault()}
               onContextMenu={(e) => e.preventDefault()}
               onPointerDown={(e) => onPlayerPointerDown(e, p, teamKey)}
@@ -120,6 +123,7 @@ export function TeamGeneratorPage({
   onOpenAddBackup,
   onGenerate,
   onConfirmTeamTransfer,
+  onConfirmTeamSwap,
   onChangeCaptain,
   onOpenHistory,
   onToast,
@@ -143,6 +147,12 @@ export function TeamGeneratorPage({
     fromTeam: TeamKey,
     toTeam: TeamKey
   ) => Promise<void>;
+  onConfirmTeamSwap: (
+    playerAId: number,
+    teamA: TeamKey,
+    playerBId: number,
+    teamB: TeamKey
+  ) => Promise<void>;
   onChangeCaptain: (team: TeamKey, playerIdx: number) => void;
   onOpenHistory: () => void;
   onToast: (msg: string) => void;
@@ -155,6 +165,7 @@ export function TeamGeneratorPage({
     isTouch: boolean;
   } | null>(null);
   const [pitchDragOver, setPitchDragOver] = useState<TeamKey | null>(null);
+  const [hoverSwapPlayerId, setHoverSwapPlayerId] = useState<number | null>(null);
   const [activePitchDrag, setActivePitchDrag] = useState<{
     player: AssignedTeamPlayer;
     x: number;
@@ -165,6 +176,12 @@ export function TeamGeneratorPage({
     player: AssignedTeamPlayer;
     fromTeam: TeamKey;
     toTeam: TeamKey;
+  } | null>(null);
+  const [pendingSwap, setPendingSwap] = useState<{
+    playerA: AssignedTeamPlayer;
+    teamA: TeamKey;
+    playerB: AssignedTeamPlayer;
+    teamB: TeamKey;
   } | null>(null);
   const [newBoxName, setNewBoxName] = useState('');
   const [newBoxPos, setNewBoxPos] = useState<Position>('Defender');
@@ -391,7 +408,8 @@ export function TeamGeneratorPage({
     x: number;
     y: number;
     started: boolean;
-    dropTarget: TeamKey | null;
+    dropTargetTeam: TeamKey | null;
+    dropTargetPlayerId: number | null;
     scrollTarget: Window | HTMLElement;
     scrollCarryY: number;
     rafId: number | null;
@@ -399,18 +417,83 @@ export function TeamGeneratorPage({
     detachListeners: (() => void) | null;
   } | null>(null);
 
-  const findDropTeamAt = useCallback((x: number, y: number): TeamKey | null => {
-    if (typeof document.elementsFromPoint !== 'function') return null;
-    const els = document.elementsFromPoint(x, y);
-    for (const el of els) {
-      const target = (el as HTMLElement).closest?.('[data-team-pitch]') as HTMLElement | null;
-      const team = target?.dataset.teamPitch;
-      if (team === 'A' || team === 'B' || team === 'C') {
-        return team;
+  const findPitchDropTargetAt = useCallback(
+    (
+      x: number,
+      y: number,
+      sourceTeam: TeamKey,
+      draggedPlayerId: number
+    ): { team: TeamKey | null; targetPlayerId: number | null } => {
+      if (typeof document.elementsFromPoint !== 'function') {
+        return { team: null, targetPlayerId: null };
       }
-    }
-    return null;
-  }, []);
+      const els = document.elementsFromPoint(x, y);
+      let teamHit: TeamKey | null = null;
+      let teamContainer: HTMLElement | null = null;
+
+      for (const el of els) {
+        const playerEl = (el as HTMLElement).closest?.(
+          '[data-pitch-player-id]'
+        ) as HTMLElement | null;
+        if (playerEl?.dataset.pitchPlayerId && playerEl.dataset.pitchTeam) {
+          const pId = Number(playerEl.dataset.pitchPlayerId);
+          const pTeam = playerEl.dataset.pitchTeam as TeamKey;
+          if (
+            (pTeam === 'A' || pTeam === 'B' || pTeam === 'C') &&
+            pTeam !== sourceTeam &&
+            pId !== draggedPlayerId
+          ) {
+            return { team: pTeam, targetPlayerId: pId };
+          }
+        }
+        if (!teamContainer) {
+          const target = (el as HTMLElement).closest?.(
+            '[data-team-pitch]'
+          ) as HTMLElement | null;
+          const team = target?.dataset.teamPitch;
+          if (team === 'A' || team === 'B' || team === 'C') {
+            teamHit = team;
+            teamContainer = target;
+          }
+        }
+      }
+
+      // Secondary proximity check inside the hovered pitch container for comfortable touch swaps
+      if (teamContainer && teamHit && teamHit !== sourceTeam) {
+        const candidates = teamContainer.querySelectorAll<HTMLElement>(
+          '[data-pitch-player-id]'
+        );
+        let bestId: number | null = null;
+        let bestDist = Infinity;
+        const pad = 6;
+        candidates.forEach((cand) => {
+          const pId = Number(cand.dataset.pitchPlayerId);
+          if (!Number.isInteger(pId) || pId === draggedPlayerId) return;
+          const rect = cand.getBoundingClientRect();
+          if (
+            x >= rect.left - pad &&
+            x <= rect.right + pad &&
+            y >= rect.top - pad &&
+            y <= rect.bottom + pad
+          ) {
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            const dist = Math.hypot(x - cx, y - cy);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestId = pId;
+            }
+          }
+        });
+        if (bestId !== null) {
+          return { team: teamHit, targetPlayerId: bestId };
+        }
+      }
+
+      return { team: teamHit, targetPlayerId: null };
+    },
+    []
+  );
 
   const cleanupPitchDragGlobals = useCallback(() => {
     const session = pitchDragSessionRef.current;
@@ -434,6 +517,7 @@ export function TeamGeneratorPage({
     document.documentElement.classList.remove('dragging-player', 'dragging-touch-lock');
     document.body.classList.remove('dragging-player', 'dragging-touch-lock');
     setPitchDragOver(null);
+    setHoverSwapPlayerId(null);
     setActivePitchDrag(null);
   }, []);
 
@@ -446,21 +530,37 @@ export function TeamGeneratorPage({
       const finalX = e ? e.clientX : session.x;
       const finalY = e ? e.clientY : session.y;
       const wasStarted = session.started;
-      const targetTeam = wasStarted ? findDropTeamAt(finalX, finalY) : null;
       const sourceTeam = session.sourceTeam;
       const draggedPlayer = session.player;
+      const hit = wasStarted
+        ? findPitchDropTargetAt(finalX, finalY, sourceTeam, draggedPlayer.id)
+        : { team: null, targetPlayerId: null };
 
       cleanupPitchDragGlobals();
 
-      if (wasStarted && commitDrop && targetTeam && targetTeam !== sourceTeam) {
+      if (wasStarted && commitDrop && hit.team && hit.team !== sourceTeam) {
+        if (hit.targetPlayerId !== null && teams) {
+          const targetPlayer = teams[hit.team].find(
+            (p) => p.id === hit.targetPlayerId
+          );
+          if (targetPlayer) {
+            setPendingSwap({
+              playerA: draggedPlayer,
+              teamA: sourceTeam,
+              playerB: targetPlayer,
+              teamB: hit.team,
+            });
+            return;
+          }
+        }
         setPendingTransfer({
           player: draggedPlayer,
           fromTeam: sourceTeam,
-          toTeam: targetTeam,
+          toTeam: hit.team,
         });
       }
     },
-    [cleanupPitchDragGlobals, findDropTeamAt]
+    [cleanupPitchDragGlobals, findPitchDropTargetAt, teams]
   );
 
   useEffect(() => {
@@ -631,7 +731,7 @@ export function TeamGeneratorPage({
     player: AssignedTeamPlayer,
     sourceTeam: TeamKey
   ) => {
-    if (pendingTransfer) return;
+    if (pendingTransfer || pendingSwap) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (pitchDragSessionRef.current) {
       cleanupPitchDragGlobals();
@@ -683,10 +783,19 @@ export function TeamGeneratorPage({
         );
       }
 
-      const hit = findDropTeamAt(ev.clientX, ev.clientY);
-      if (hit !== session.dropTarget) {
-        session.dropTarget = hit;
-        setPitchDragOver(hit);
+      const hit = findPitchDropTargetAt(
+        ev.clientX,
+        ev.clientY,
+        session.sourceTeam,
+        session.player.id
+      );
+      if (hit.team !== session.dropTargetTeam) {
+        session.dropTargetTeam = hit.team;
+        setPitchDragOver(hit.team);
+      }
+      if (hit.targetPlayerId !== session.dropTargetPlayerId) {
+        session.dropTargetPlayerId = hit.targetPlayerId;
+        setHoverSwapPlayerId(hit.targetPlayerId);
       }
 
       const speed = computeAutoScrollSpeed(ev.clientY, session.scrollTarget, session.isTouch);
@@ -705,10 +814,19 @@ export function TeamGeneratorPage({
           }
           scrollSessionBy(cur, curSpeed * (dt / 16.67));
 
-          const nextHit = findDropTeamAt(cur.x, cur.y);
-          if (nextHit !== cur.dropTarget) {
-            cur.dropTarget = nextHit;
-            setPitchDragOver(nextHit);
+          const nextHit = findPitchDropTargetAt(
+            cur.x,
+            cur.y,
+            cur.sourceTeam,
+            cur.player.id
+          );
+          if (nextHit.team !== cur.dropTargetTeam) {
+            cur.dropTargetTeam = nextHit.team;
+            setPitchDragOver(nextHit.team);
+          }
+          if (nextHit.targetPlayerId !== cur.dropTargetPlayerId) {
+            cur.dropTargetPlayerId = nextHit.targetPlayerId;
+            setHoverSwapPlayerId(nextHit.targetPlayerId);
           }
           cur.rafId = window.requestAnimationFrame(tick);
         };
@@ -758,7 +876,8 @@ export function TeamGeneratorPage({
       x: e.clientX,
       y: e.clientY,
       started: false,
-      dropTarget: null,
+      dropTargetTeam: null,
+      dropTargetPlayerId: null,
       scrollTarget: findScrollContainer(pitchesContainerRef.current),
       scrollCarryY: 0,
       rafId: null,
@@ -878,6 +997,7 @@ export function TeamGeneratorPage({
 
   const handleGenerateClick = async () => {
     setPendingTransfer(null);
+    setPendingSwap(null);
     const success = await onGenerate();
     if (!success) {
       onToast('Cannot generate: fix comparison box assignments.');
@@ -891,6 +1011,24 @@ export function TeamGeneratorPage({
 
   const pitchTeams = useMemo<GeneratedTeams | null>(() => {
     if (!teams) return null;
+    if (pendingSwap) {
+      const next: GeneratedTeams = {
+        A: [...teams.A],
+        B: [...teams.B],
+        C: [...teams.C],
+      };
+      const idxA = next[pendingSwap.teamA].findIndex(
+        (p) => p.id === pendingSwap.playerA.id
+      );
+      const idxB = next[pendingSwap.teamB].findIndex(
+        (p) => p.id === pendingSwap.playerB.id
+      );
+      if (idxA !== -1 && idxB !== -1) {
+        next[pendingSwap.teamA][idxA] = pendingSwap.playerB;
+        next[pendingSwap.teamB][idxB] = pendingSwap.playerA;
+      }
+      return next;
+    }
     if (!pendingTransfer) return teams;
     const next: GeneratedTeams = {
       A: [...teams.A],
@@ -907,7 +1045,7 @@ export function TeamGeneratorPage({
       pendingTransfer.player,
     ];
     return next;
-  }, [teams, pendingTransfer]);
+  }, [teams, pendingTransfer, pendingSwap]);
 
   const simpleListText = useMemo(
     () => (teams ? formatSimpleTeamListText(teams) : ''),
@@ -1417,7 +1555,7 @@ export function TeamGeneratorPage({
                     A. Pitch Results · Drag players between teams
                   </h3>
                   <p className="mut">
-                    Hold and drag any player onto another team&apos;s pitch to propose a transfer. Each change requires confirmation.
+                    Drag a player onto another team&apos;s player to swap them, or onto open pitch to move teams. Each change requires confirmation.
                   </p>
                 </div>
                 <div className="simple-teams-actions">
@@ -1457,6 +1595,15 @@ export function TeamGeneratorPage({
                   const list = pitchTeams[t];
                   const confirmedList = teams[t];
                   const captainId = confirmedList[0]?.id ?? null;
+                  const pendingIdsForTeam: number[] = [];
+                  if (pendingTransfer && pendingTransfer.toTeam === t) {
+                    pendingIdsForTeam.push(pendingTransfer.player.id);
+                  }
+                  if (pendingSwap) {
+                    if (pendingSwap.teamA === t) pendingIdsForTeam.push(pendingSwap.playerB.id);
+                    if (pendingSwap.teamB === t) pendingIdsForTeam.push(pendingSwap.playerA.id);
+                  }
+
                   return (
                     <div
                       key={t}
@@ -1470,7 +1617,7 @@ export function TeamGeneratorPage({
                         Team {t} ({list.length}) · captain:{' '}
                         <select
                           value={0}
-                          disabled={pendingTransfer !== null}
+                          disabled={pendingTransfer !== null || pendingSwap !== null}
                           style={{ width: 'auto', margin: 0, padding: 3 }}
                           onChange={(e) =>
                             onChangeCaptain(t, Number(e.target.value))
@@ -1488,11 +1635,8 @@ export function TeamGeneratorPage({
                         list={list}
                         captainId={captainId}
                         draggingPlayerId={activePitchDrag?.player.id ?? null}
-                        pendingPlayerId={
-                          pendingTransfer && pendingTransfer.toTeam === t
-                            ? pendingTransfer.player.id
-                            : null
-                        }
+                        pendingPlayerIds={pendingIdsForTeam}
+                        swapTargetPlayerId={hoverSwapPlayerId}
                         onPlayerPointerDown={startPitchPlayerDrag}
                         onPlayerLostCapture={handlePitchLostPointerCapture}
                       />
@@ -1571,6 +1715,25 @@ export function TeamGeneratorPage({
           <b>{activePitchDrag.player.n}</b>
           <span className="pl-pos">{activePitchDrag.player.pos}</span>
         </div>
+      ) : null}
+
+      {pendingSwap ? (
+        <ConfirmTeamSwapModal
+          playerA={pendingSwap.playerA}
+          teamA={pendingSwap.teamA}
+          playerB={pendingSwap.playerB}
+          teamB={pendingSwap.teamB}
+          onConfirm={async () => {
+            await onConfirmTeamSwap(
+              pendingSwap.playerA.id,
+              pendingSwap.teamA,
+              pendingSwap.playerB.id,
+              pendingSwap.teamB
+            );
+            setPendingSwap(null);
+          }}
+          onCancel={() => setPendingSwap(null)}
+        />
       ) : null}
 
       {pendingTransfer ? (

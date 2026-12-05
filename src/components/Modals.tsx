@@ -1221,3 +1221,104 @@ export function ConfirmTeamTransferModal({
     </Modal>
   );
 }
+
+export function ConfirmTeamSwapModal({
+  playerA,
+  teamA,
+  playerB,
+  teamB,
+  onConfirm,
+  onCancel,
+}: {
+  playerA: AssignedTeamPlayer;
+  teamA: TeamKey;
+  playerB: AssignedTeamPlayer;
+  teamB: TeamKey;
+  onConfirm: () => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+
+  return (
+    <Modal
+      onClose={() => {
+        if (!saving) onCancel();
+      }}
+    >
+      <h3>Confirm player swap</h3>
+      <p style={{ marginBottom: 14, lineHeight: 1.5 }}>
+        <b>{playerA.n}</b> (Team {teamA}) and <b>{playerB.n}</b> (Team {teamB})
+        will exchange teams simultaneously. Both players keep their original positions.
+      </p>
+
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: '1fr auto 1fr',
+          gap: 8,
+          alignItems: 'center',
+          marginBottom: 16,
+          padding: 12,
+          borderRadius: 14,
+          background: 'var(--bg2)',
+          border: '1px solid var(--b)',
+        }}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 4 }}>
+          <Avatar player={playerA} />
+          <b style={{ fontSize: 13 }}>{playerA.n}</b>
+          <span className="mut">{playerA.pos}</span>
+          <span className="pill n">Team {teamA} → Team {teamB}</span>
+        </div>
+
+        <span style={{ color: 'var(--g)', fontWeight: 700, fontSize: 20 }}>
+          ⇄
+        </span>
+
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', textAlign: 'center', gap: 4 }}>
+          <Avatar player={playerB} />
+          <b style={{ fontSize: 13 }}>{playerB.n}</b>
+          <span className="mut">{playerB.pos}</span>
+          <span className="pill n">Team {teamB} → Team {teamA}</span>
+        </div>
+      </div>
+
+      {err ? (
+        <p className="dn" style={{ marginBottom: 12 }}>
+          {err}
+        </p>
+      ) : null}
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          className="btn"
+          type="button"
+          disabled={saving}
+          onClick={async () => {
+            setSaving(true);
+            setErr('');
+            try {
+              await onConfirm();
+            } catch (e) {
+              setErr(
+                e instanceof Error ? e.message : 'Unable to save player swap.'
+              );
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? 'Swapping...' : 'Confirm Swap'}
+        </button>
+        <button
+          className="btn ghost"
+          type="button"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+      </div>
+    </Modal>
+  );
+}

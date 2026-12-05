@@ -244,6 +244,19 @@ export const api = {
         body,
       }
     ),
+  swapGenerationPlayers: (
+    token: string,
+    generationId: string,
+    body: { playerAId: number; teamA: TeamKey; playerBId: number; teamB: TeamKey }
+  ) =>
+    apiRequest<{ generationId: string; teams: GeneratedTeams; club: ClubData }>(
+      `/api/club/generations/${generationId}/swap`,
+      {
+        method: 'POST',
+        token,
+        body,
+      }
+    ),
   setGenerationCaptain: (
     token: string,
     generationId: string,

@@ -2040,6 +2040,160 @@ export function createApiApp() {
     })
   );
 
+  app.post(
+    '/api/club/generations/:id/swap',
+    authenticate,
+    requireRole('cap'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const clubId = await getActiveCaptainClubId(req, res);
+      if (!clubId) return;
+      const generationId = req.params.id;
+      if (
+        typeof generationId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(generationId)
+      ) {
+        res.status(400).json({ error: 'Invalid generation ID.' });
+        return;
+      }
+
+      const playerAId = Number(req.body?.playerAId);
+      const playerBId = Number(req.body?.playerBId);
+      const teamA = req.body?.teamA as TeamKey;
+      const teamB = req.body?.teamB as TeamKey;
+
+      if (
+        !Number.isInteger(playerAId) ||
+        playerAId <= 0 ||
+        !Number.isInteger(playerBId) ||
+        playerBId <= 0 ||
+        playerAId === playerBId
+      ) {
+        res.status(400).json({ error: 'Two distinct valid players are required to swap.' });
+        return;
+      }
+      if (!TEAM_KEYS.includes(teamA) || !TEAM_KEYS.includes(teamB) || teamA === teamB) {
+        res.status(400).json({ error: 'Two distinct valid teams are required to swap.' });
+        return;
+      }
+
+      const clubData = await buildClubData(clubId);
+      const rosterMap = new Map(
+        [...clubData.players, ...clubData.backups].map((p) => [p.id, p])
+      );
+      const boxMap = new Map(clubData.comparisonBoxes.map((b) => [b.id, b]));
+      const rosterPlayerA = rosterMap.get(playerAId);
+      const rosterPlayerB = rosterMap.get(playerBId);
+      if (!rosterPlayerA || !rosterPlayerB) {
+        res.status(404).json({ error: 'One or both players were not found in club roster.' });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      let updatedTeams: GeneratedTeams | null = null;
+      try {
+        await client.query('BEGIN');
+        const genRes = await client.query<{ teams: GeneratedTeams }>(
+          `SELECT teams FROM generations WHERE id = $1 AND club_id = $2 FOR UPDATE`,
+          [generationId, clubId]
+        );
+        const row = genRes.rows[0];
+        if (!row) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Team generation not found.' });
+          return;
+        }
+
+        const curTeams = row.teams;
+        const listA = Array.isArray(curTeams?.[teamA]) ? [...curTeams[teamA]] : [];
+        const listB = Array.isArray(curTeams?.[teamB]) ? [...curTeams[teamB]] : [];
+        const idxA = listA.findIndex((p) => p.id === playerAId);
+        const idxB = listB.findIndex((p) => p.id === playerBId);
+
+        if (idxA === -1) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Player "${rosterPlayerA.n}" is not currently assigned to Team ${teamA}.`,
+          });
+          return;
+        }
+        if (idxB === -1) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Player "${rosterPlayerB.n}" is not currently assigned to Team ${teamB}.`,
+          });
+          return;
+        }
+
+        const otherA = TEAM_KEYS.find(
+          (k) => k !== teamA && Array.isArray(curTeams?.[k]) && curTeams[k].some((p) => p.id === playerAId)
+        );
+        const otherB = TEAM_KEYS.find(
+          (k) => k !== teamB && Array.isArray(curTeams?.[k]) && curTeams[k].some((p) => p.id === playerBId)
+        );
+        if (otherA || otherB) {
+          await client.query('ROLLBACK');
+          res.status(400).json({ error: 'A player already exists in another team.' });
+          return;
+        }
+
+        listA[idxA] = {
+          id: rosterPlayerB.id,
+          n: rosterPlayerB.n,
+          pos: rosterPlayerB.pos,
+          boxId: rosterPlayerB.boxId,
+          boxName: rosterPlayerB.boxId ? boxMap.get(rosterPlayerB.boxId)?.name : undefined,
+          photo: rosterPlayerB.photo,
+        };
+        listB[idxB] = {
+          id: rosterPlayerA.id,
+          n: rosterPlayerA.n,
+          pos: rosterPlayerA.pos,
+          boxId: rosterPlayerA.boxId,
+          boxName: rosterPlayerA.boxId ? boxMap.get(rosterPlayerA.boxId)?.name : undefined,
+          photo: rosterPlayerA.photo,
+        };
+
+        const nextTeams: GeneratedTeams = {
+          A: teamA === 'A' ? listA : teamB === 'A' ? listB : [...(curTeams.A || [])],
+          B: teamA === 'B' ? listA : teamB === 'B' ? listB : [...(curTeams.B || [])],
+          C: teamA === 'C' ? listA : teamB === 'C' ? listB : [...(curTeams.C || [])],
+        };
+
+        const seen = new Set<number>();
+        for (const k of TEAM_KEYS) {
+          for (const member of nextTeams[k]) {
+            if (seen.has(member.id)) {
+              await client.query('ROLLBACK');
+              res.status(400).json({ error: 'Swap would create a duplicate player across teams.' });
+              return;
+            }
+            seen.add(member.id);
+          }
+        }
+
+        await client.query(
+          `UPDATE generations SET teams = $1::jsonb WHERE id = $2 AND club_id = $3`,
+          [JSON.stringify(nextTeams), generationId, clubId]
+        );
+        await client.query(
+          `UPDATE clubs SET last_active_at = NOW() WHERE id = $1`,
+          [clubId]
+        );
+        await client.query('COMMIT');
+        updatedTeams = nextTeams;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      const refreshedClub = await buildClubData(clubId);
+      res.json({ generationId, teams: updatedTeams, club: refreshedClub });
+    })
+  );
+
   app.patch(
     '/api/club/generations/:id/captain',
     authenticate,
