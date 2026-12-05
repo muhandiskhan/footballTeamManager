@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   exportTeamImage,
   formatSimpleTeamListText,
@@ -21,12 +22,271 @@ import type {
 import { ConfirmTeamSwapModal, ConfirmTeamTransferModal } from './Modals';
 import { Avatar } from './SharedUI';
 
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface ActiveSwapFlight {
+  key: number;
+  playerA: AssignedTeamPlayer;
+  teamA: TeamKey;
+  playerB: AssignedTeamPlayer;
+  teamB: TeamKey;
+  fromDocA: Point | null;
+  fromDocB: Point | null;
+}
+
+function readPitchPlayerCenterDoc(team: TeamKey, playerId: number): Point | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.querySelector<HTMLElement>(
+    `[data-pitch-team="${team}"][data-pitch-player-id="${playerId}"]`
+  );
+  if (!el) return null;
+  const rect = el.getBoundingClientRect();
+  return {
+    x: rect.left + rect.width / 2 + window.scrollX,
+    y: rect.top + rect.height / 2 + window.scrollY,
+  };
+}
+
+function SwapFlightOverlay({
+  flight,
+  onComplete,
+}: {
+  flight: ActiveSwapFlight;
+  onComplete: () => void;
+}) {
+  const cardARef = useRef<HTMLDivElement | null>(null);
+  const cardBRef = useRef<HTMLDivElement | null>(null);
+  const glowPathARef = useRef<SVGPathElement | null>(null);
+  const trailPathARef = useRef<SVGPathElement | null>(null);
+  const glowPathBRef = useRef<SVGPathElement | null>(null);
+  const trailPathBRef = useRef<SVGPathElement | null>(null);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+
+  useLayoutEffect(() => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    const toDocA = readPitchPlayerCenterDoc(flight.teamB, flight.playerA.id);
+    const toDocB = readPitchPlayerCenterDoc(flight.teamA, flight.playerB.id);
+
+    if (prefersReducedMotion || !flight.fromDocA || !flight.fromDocB || !toDocA || !toDocB) {
+      const timer = window.setTimeout(() => onCompleteRef.current(), prefersReducedMotion ? 160 : 0);
+      return () => window.clearTimeout(timer);
+    }
+
+    const startScrollX = window.scrollX;
+    const startScrollY = window.scrollY;
+    const viewH = window.visualViewport?.height || window.innerHeight;
+    const clampVisY = (docY: number) => {
+      const vy = docY - startScrollY;
+      return Math.max(-72, Math.min(viewH + 72, vy)) + startScrollY;
+    };
+
+    const startA: Point = { x: flight.fromDocA.x, y: clampVisY(flight.fromDocA.y) };
+    const endA: Point = { x: toDocA.x, y: clampVisY(toDocA.y) };
+    const startB: Point = { x: flight.fromDocB.x, y: clampVisY(flight.fromDocB.y) };
+    const endB: Point = { x: toDocB.x, y: clampVisY(toDocB.y) };
+
+    const buildCurve = (from: Point, to: Point) => {
+      const dx = to.x - from.x;
+      const dy = to.y - from.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const arc = Math.min(90, Math.max(32, dist * 0.2));
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      return {
+        x0: from.x,
+        y0: from.y,
+        cx: (from.x + to.x) / 2 + nx * arc,
+        cy: (from.y + to.y) / 2 + ny * arc,
+        x2: to.x,
+        y2: to.y,
+      };
+    };
+
+    const curveA = buildCurve(startA, endA);
+    const curveB = buildCurve(startB, endB);
+
+    const formatPath = (c: ReturnType<typeof buildCurve>, sx: number, sy: number) =>
+      `M ${c.x0 - sx} ${c.y0 - sy} Q ${c.cx - sx} ${c.cy - sy} ${c.x2 - sx} ${c.y2 - sy}`;
+
+    const dA = formatPath(curveA, startScrollX, startScrollY);
+    const dB = formatPath(curveB, startScrollX, startScrollY);
+
+    [glowPathARef.current, trailPathARef.current].forEach((p) => {
+      if (p) p.setAttribute('d', dA);
+    });
+    [glowPathBRef.current, trailPathBRef.current].forEach((p) => {
+      if (p) p.setAttribute('d', dB);
+    });
+
+    const lenA = trailPathARef.current?.getTotalLength?.() || 1;
+    const lenB = trailPathBRef.current?.getTotalLength?.() || 1;
+    if (glowPathARef.current) {
+      glowPathARef.current.style.strokeDasharray = `${lenA}`;
+      glowPathARef.current.style.strokeDashoffset = `${lenA}`;
+    }
+    if (trailPathARef.current) {
+      trailPathARef.current.style.strokeDasharray = `${lenA}`;
+      trailPathARef.current.style.strokeDashoffset = `${lenA}`;
+    }
+    if (glowPathBRef.current) {
+      glowPathBRef.current.style.strokeDasharray = `${lenB}`;
+      glowPathBRef.current.style.strokeDashoffset = `${lenB}`;
+    }
+    if (trailPathBRef.current) {
+      trailPathBRef.current.style.strokeDasharray = `${lenB}`;
+      trailPathBRef.current.style.strokeDashoffset = `${lenB}`;
+    }
+
+    const evalCurve = (c: ReturnType<typeof buildCurve>, e: number): Point => {
+      const inv = 1 - e;
+      return {
+        x: inv * inv * c.x0 + 2 * inv * e * c.cx + e * e * c.x2,
+        y: inv * inv * c.y0 + 2 * inv * e * c.cy + e * e * c.y2,
+      };
+    };
+
+    const durationMs = 760;
+    const t0 = performance.now();
+    let rafId = 0;
+    let finished = false;
+
+    const placeCards = (e: number) => {
+      const curScrollX = window.scrollX;
+      const curScrollY = window.scrollY;
+      const pA = evalCurve(curveA, e);
+      const pB = evalCurve(curveB, e);
+      const scale = 1 + 0.16 * Math.sin(e * Math.PI);
+
+      if (cardARef.current) {
+        cardARef.current.style.transform = `translate3d(${pA.x - curScrollX}px, ${
+          pA.y - curScrollY
+        }px, 0) translate(-50%, -50%) scale(${scale.toFixed(3)})`;
+      }
+      if (cardBRef.current) {
+        cardBRef.current.style.transform = `translate3d(${pB.x - curScrollX}px, ${
+          pB.y - curScrollY
+        }px, 0) translate(-50%, -50%) scale(${scale.toFixed(3)})`;
+      }
+
+      if (curScrollX !== startScrollX || curScrollY !== startScrollY) {
+        const nextDA = formatPath(curveA, curScrollX, curScrollY);
+        const nextDB = formatPath(curveB, curScrollX, curScrollY);
+        [glowPathARef.current, trailPathARef.current].forEach((p) => {
+          if (p) p.setAttribute('d', nextDA);
+        });
+        [glowPathBRef.current, trailPathBRef.current].forEach((p) => {
+          if (p) p.setAttribute('d', nextDB);
+        });
+      }
+
+      if (glowPathARef.current) {
+        glowPathARef.current.style.strokeDashoffset = `${lenA * (1 - e)}`;
+      }
+      if (trailPathARef.current) {
+        trailPathARef.current.style.strokeDashoffset = `${lenA * (1 - e)}`;
+      }
+      if (glowPathBRef.current) {
+        glowPathBRef.current.style.strokeDashoffset = `${lenB * (1 - e)}`;
+      }
+      if (trailPathBRef.current) {
+        trailPathBRef.current.style.strokeDashoffset = `${lenB * (1 - e)}`;
+      }
+    };
+
+    placeCards(0);
+
+    const step = (now: number) => {
+      const t = Math.min(1, (now - t0) / durationMs);
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      placeCards(eased);
+      if (t < 1) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        finished = true;
+        onCompleteRef.current();
+      }
+    };
+
+    rafId = window.requestAnimationFrame(step);
+    return () => {
+      if (!finished) window.cancelAnimationFrame(rafId);
+    };
+  }, [flight]);
+
+  if (typeof document === 'undefined') return null;
+
+  return createPortal(
+    <div className="swap-flight-overlay" data-testid="swap-flight-overlay" aria-hidden="true">
+      <svg className="swap-trail-svg">
+        <path
+          ref={glowPathARef}
+          fill="none"
+          stroke="#25D366"
+          strokeOpacity="0.32"
+          strokeWidth="10"
+          strokeLinecap="round"
+        />
+        <path
+          ref={trailPathARef}
+          fill="none"
+          stroke="#6ee7b7"
+          strokeOpacity="0.92"
+          strokeWidth="3"
+          strokeLinecap="round"
+        />
+        <path
+          ref={glowPathBRef}
+          fill="none"
+          stroke="#f59e0b"
+          strokeOpacity="0.28"
+          strokeWidth="10"
+          strokeLinecap="round"
+        />
+        <path
+          ref={trailPathBRef}
+          fill="none"
+          stroke="#fcd34d"
+          strokeOpacity="0.92"
+          strokeWidth="3"
+          strokeLinecap="round"
+        />
+      </svg>
+
+      <div ref={cardARef} className="pl-swap-flying" data-testid="swap-flying-a">
+        <span className="swap-badge">⇄</span>
+        <Avatar player={flight.playerA} />
+        <b>{flight.playerA.n}</b>
+        <span className="pl-pos">{flight.playerA.pos}</span>
+      </div>
+
+      <div ref={cardBRef} className="pl-swap-flying variant-b" data-testid="swap-flying-b">
+        <span className="swap-badge">⇄</span>
+        <Avatar player={flight.playerB} />
+        <b>{flight.playerB.n}</b>
+        <span className="pl-pos">{flight.playerB.pos}</span>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
 function PitchView({
   teamKey,
   list,
   captainId,
   draggingPlayerId,
   pendingPlayerIds,
+  selectedSwapPlayerIds,
+  hiddenSwapPlayerIds,
+  landedSwapPlayerIds,
   swapTargetPlayerId,
   onPlayerPointerDown,
   onPlayerLostCapture,
@@ -36,6 +296,9 @@ function PitchView({
   captainId: number | null;
   draggingPlayerId: number | null;
   pendingPlayerIds: number[];
+  selectedSwapPlayerIds: number[];
+  hiddenSwapPlayerIds: number[];
+  landedSwapPlayerIds: number[];
   swapTargetPlayerId: number | null;
   onPlayerPointerDown: (
     e: React.PointerEvent<HTMLDivElement>,
@@ -73,6 +336,9 @@ function PitchView({
               : rows[pos];
           const isDragging = draggingPlayerId === p.id;
           const isPending = pendingPlayerIds.includes(p.id);
+          const isSwapSelected = selectedSwapPlayerIds.includes(p.id);
+          const isSwapHidden = hiddenSwapPlayerIds.includes(p.id);
+          const isSwapLanded = landedSwapPlayerIds.includes(p.id);
           const isSwapTarget = swapTargetPlayerId === p.id;
 
           return (
@@ -83,7 +349,11 @@ function PitchView({
               draggable={false}
               className={`pl ${isDragging ? 'dragging-src' : ''} ${
                 isPending ? 'pl-pending' : ''
-              } ${isSwapTarget ? 'pl-swap-target' : ''}`}
+              } ${isSwapTarget ? 'pl-swap-target' : ''} ${
+                isSwapSelected ? 'pl-swap-selected' : ''
+              } ${isSwapHidden ? 'pl-swapping-hidden' : ''} ${
+                isSwapLanded ? 'pl-swap-landed' : ''
+              }`}
               style={{
                 left: `${((rowIndex + 1) / (rowLength + 1)) * 100}%`,
                 top: `${topPct}%`,
@@ -95,6 +365,7 @@ function PitchView({
               onPointerDown={(e) => onPlayerPointerDown(e, p, teamKey)}
               onLostPointerCapture={onPlayerLostCapture}
             >
+              {isSwapSelected ? <span className="swap-badge">⇄</span> : null}
               {captainId === p.id ? <span className="cap">C</span> : null}
               <Avatar player={p} />
               <b>{p.n}</b>
@@ -183,6 +454,8 @@ export function TeamGeneratorPage({
     playerB: AssignedTeamPlayer;
     teamB: TeamKey;
   } | null>(null);
+  const [swapFlight, setSwapFlight] = useState<ActiveSwapFlight | null>(null);
+  const [landedSwapIds, setLandedSwapIds] = useState<number[]>([]);
   const [newBoxName, setNewBoxName] = useState('');
   const [newBoxPos, setNewBoxPos] = useState<Position>('Defender');
   const [creatingBox, setCreatingBox] = useState(false);
@@ -198,6 +471,7 @@ export function TeamGeneratorPage({
   const pitchesContainerRef = useRef<HTMLDivElement | null>(null);
   const ghostRef = useRef<HTMLSpanElement | null>(null);
   const pitchGhostRef = useRef<HTMLDivElement | null>(null);
+  const landedTimerRef = useRef<number | null>(null);
   const onMoveChipRef = useRef(onMoveChip);
   onMoveChipRef.current = onMoveChip;
 
@@ -567,6 +841,9 @@ export function TeamGeneratorPage({
     return () => {
       cleanupDragGlobals();
       cleanupPitchDragGlobals();
+      if (landedTimerRef.current) {
+        window.clearTimeout(landedTimerRef.current);
+      }
     };
   }, [cleanupDragGlobals, cleanupPitchDragGlobals]);
 
@@ -731,7 +1008,7 @@ export function TeamGeneratorPage({
     player: AssignedTeamPlayer,
     sourceTeam: TeamKey
   ) => {
-    if (pendingTransfer || pendingSwap) return;
+    if (pendingTransfer || pendingSwap || swapFlight) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (pitchDragSessionRef.current) {
       cleanupPitchDragGlobals();
@@ -1011,24 +1288,6 @@ export function TeamGeneratorPage({
 
   const pitchTeams = useMemo<GeneratedTeams | null>(() => {
     if (!teams) return null;
-    if (pendingSwap) {
-      const next: GeneratedTeams = {
-        A: [...teams.A],
-        B: [...teams.B],
-        C: [...teams.C],
-      };
-      const idxA = next[pendingSwap.teamA].findIndex(
-        (p) => p.id === pendingSwap.playerA.id
-      );
-      const idxB = next[pendingSwap.teamB].findIndex(
-        (p) => p.id === pendingSwap.playerB.id
-      );
-      if (idxA !== -1 && idxB !== -1) {
-        next[pendingSwap.teamA][idxA] = pendingSwap.playerB;
-        next[pendingSwap.teamB][idxB] = pendingSwap.playerA;
-      }
-      return next;
-    }
     if (!pendingTransfer) return teams;
     const next: GeneratedTeams = {
       A: [...teams.A],
@@ -1045,7 +1304,9 @@ export function TeamGeneratorPage({
       pendingTransfer.player,
     ];
     return next;
-  }, [teams, pendingTransfer, pendingSwap]);
+  }, [teams, pendingTransfer]);
+
+  const isSwapping = swapFlight !== null;
 
   const simpleListText = useMemo(
     () => (teams ? formatSimpleTeamListText(teams) : ''),
@@ -1528,7 +1789,7 @@ export function TeamGeneratorPage({
         <button
           className="btn gen"
           type="button"
-          disabled={generating}
+          disabled={generating || isSwapping}
           onClick={() => void handleGenerateClick()}
         >
           {generating ? 'GENERATING...' : 'GENERATE FAIR TEAMS'}
@@ -1590,6 +1851,24 @@ export function TeamGeneratorPage({
                 </div>
               </div>
 
+              {isSwapping && swapFlight ? (
+                <div
+                  className="swap-status-banner"
+                  data-testid="swapping-indicator"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="swap-status-left">
+                    <span className="swap-status-dot" />
+                    <span>Swapping players...</span>
+                  </div>
+                  <span>
+                    {swapFlight.playerA.n} (Team {swapFlight.teamA}) ⇄{' '}
+                    {swapFlight.playerB.n} (Team {swapFlight.teamB})
+                  </span>
+                </div>
+              ) : null}
+
               <div className="grid g3">
                 {TEAM_KEYS.map((t, idx) => {
                   const list = pitchTeams[t];
@@ -1599,9 +1878,15 @@ export function TeamGeneratorPage({
                   if (pendingTransfer && pendingTransfer.toTeam === t) {
                     pendingIdsForTeam.push(pendingTransfer.player.id);
                   }
+                  const selectedSwapIdsForTeam: number[] = [];
                   if (pendingSwap) {
-                    if (pendingSwap.teamA === t) pendingIdsForTeam.push(pendingSwap.playerB.id);
-                    if (pendingSwap.teamB === t) pendingIdsForTeam.push(pendingSwap.playerA.id);
+                    if (pendingSwap.teamA === t) selectedSwapIdsForTeam.push(pendingSwap.playerA.id);
+                    if (pendingSwap.teamB === t) selectedSwapIdsForTeam.push(pendingSwap.playerB.id);
+                  }
+                  const hiddenSwapIdsForTeam: number[] = [];
+                  if (swapFlight) {
+                    if (swapFlight.teamB === t) hiddenSwapIdsForTeam.push(swapFlight.playerA.id);
+                    if (swapFlight.teamA === t) hiddenSwapIdsForTeam.push(swapFlight.playerB.id);
                   }
 
                   return (
@@ -1610,14 +1895,18 @@ export function TeamGeneratorPage({
                       data-team-pitch={t}
                       className={`card pitch-card ${
                         pitchDragOver === t ? 'pitch-ov' : ''
-                      }`}
+                      } ${isSwapping ? 'pitch-swapping' : ''}`}
                       style={{ animation: `pg .5s ${idx * 0.15}s both` }}
                     >
                       <h3>
                         Team {t} ({list.length}) · captain:{' '}
                         <select
                           value={0}
-                          disabled={pendingTransfer !== null || pendingSwap !== null}
+                          disabled={
+                            pendingTransfer !== null ||
+                            pendingSwap !== null ||
+                            isSwapping
+                          }
                           style={{ width: 'auto', margin: 0, padding: 3 }}
                           onChange={(e) =>
                             onChangeCaptain(t, Number(e.target.value))
@@ -1636,6 +1925,9 @@ export function TeamGeneratorPage({
                         captainId={captainId}
                         draggingPlayerId={activePitchDrag?.player.id ?? null}
                         pendingPlayerIds={pendingIdsForTeam}
+                        selectedSwapPlayerIds={selectedSwapIdsForTeam}
+                        hiddenSwapPlayerIds={hiddenSwapIdsForTeam}
+                        landedSwapPlayerIds={landedSwapIds}
                         swapTargetPlayerId={hoverSwapPlayerId}
                         onPlayerPointerDown={startPitchPlayerDrag}
                         onPlayerLostCapture={handlePitchLostPointerCapture}
@@ -1717,6 +2009,23 @@ export function TeamGeneratorPage({
         </div>
       ) : null}
 
+      {swapFlight ? (
+        <SwapFlightOverlay
+          flight={swapFlight}
+          onComplete={() => {
+            const ids = [swapFlight.playerA.id, swapFlight.playerB.id];
+            setSwapFlight(null);
+            setLandedSwapIds(ids);
+            if (landedTimerRef.current) {
+              window.clearTimeout(landedTimerRef.current);
+            }
+            landedTimerRef.current = window.setTimeout(() => {
+              setLandedSwapIds([]);
+            }, 550);
+          }}
+        />
+      ) : null}
+
       {pendingSwap ? (
         <ConfirmTeamSwapModal
           playerA={pendingSwap.playerA}
@@ -1724,13 +2033,30 @@ export function TeamGeneratorPage({
           playerB={pendingSwap.playerB}
           teamB={pendingSwap.teamB}
           onConfirm={async () => {
+            const snap = pendingSwap;
+            const fromDocA = readPitchPlayerCenterDoc(snap.teamA, snap.playerA.id);
+            const fromDocB = readPitchPlayerCenterDoc(snap.teamB, snap.playerB.id);
             await onConfirmTeamSwap(
-              pendingSwap.playerA.id,
-              pendingSwap.teamA,
-              pendingSwap.playerB.id,
-              pendingSwap.teamB
+              snap.playerA.id,
+              snap.teamA,
+              snap.playerB.id,
+              snap.teamB
             );
+            if (landedTimerRef.current) {
+              window.clearTimeout(landedTimerRef.current);
+              landedTimerRef.current = null;
+            }
+            setLandedSwapIds([]);
             setPendingSwap(null);
+            setSwapFlight({
+              key: Date.now(),
+              playerA: snap.playerA,
+              teamA: snap.teamA,
+              playerB: snap.playerB,
+              teamB: snap.teamB,
+              fromDocA,
+              fromDocB,
+            });
           }}
           onCancel={() => setPendingSwap(null)}
         />

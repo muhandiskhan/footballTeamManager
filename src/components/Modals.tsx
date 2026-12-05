@@ -1269,6 +1269,9 @@ export function ConfirmTeamSwapModal({
           <Avatar player={playerA} />
           <b style={{ fontSize: 13 }}>{playerA.n}</b>
           <span className="mut">{playerA.pos}</span>
+          <span className="mut" style={{ fontSize: 11 }}>
+            Original: Team {teamA} · Destination: Team {teamB}
+          </span>
           <span className="pill n">Team {teamA} → Team {teamB}</span>
         </div>
 
@@ -1280,6 +1283,9 @@ export function ConfirmTeamSwapModal({
           <Avatar player={playerB} />
           <b style={{ fontSize: 13 }}>{playerB.n}</b>
           <span className="mut">{playerB.pos}</span>
+          <span className="mut" style={{ fontSize: 11 }}>
+            Original: Team {teamB} · Destination: Team {teamA}
+          </span>
           <span className="pill n">Team {teamB} → Team {teamA}</span>
         </div>
       </div>
