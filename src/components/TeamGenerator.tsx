@@ -1,12 +1,14 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   exportTeamImage,
+  formatSimpleTeamListText,
+  formatWhatsAppTeamsMessage,
   getBoxName,
   getGeneratorParticipants,
   getPlayerSessionCode,
   POS,
 } from '../data';
-import { validateParticipantsForGeneration } from '../teamRules';
+import { TEAM_KEYS, validateParticipantsForGeneration } from '../teamRules';
 import type {
   AnyPlayer,
   AssignedTeamPlayer,
@@ -16,35 +18,84 @@ import type {
   Position,
   TeamKey,
 } from '../types';
+import { ConfirmTeamTransferModal } from './Modals';
 import { Avatar } from './SharedUI';
 
-function PitchView({ list }: { list: AssignedTeamPlayer[] }) {
-  const rows: Record<string, number> = {
-    Striker: 12,
-    Midfielder: 42,
-    Defender: 75,
+function PitchView({
+  teamKey,
+  list,
+  captainId,
+  draggingPlayerId,
+  pendingPlayerId,
+  onPlayerPointerDown,
+  onPlayerLostCapture,
+}: {
+  teamKey: TeamKey;
+  list: AssignedTeamPlayer[];
+  captainId: number | null;
+  draggingPlayerId: number | null;
+  pendingPlayerId: number | null;
+  onPlayerPointerDown: (
+    e: React.PointerEvent<HTMLDivElement>,
+    player: AssignedTeamPlayer,
+    fromTeam: TeamKey
+  ) => void;
+  onPlayerLostCapture: (e: React.PointerEvent<HTMLDivElement>) => void;
+}) {
+  const rows: Record<Position, number> = {
+    Striker: 16,
+    Midfielder: 48,
+    Defender: 80,
   };
   let c = 0;
 
   return (
     <div className="pitch">
+      <div className="pitch-circle" />
+      <div className="pitch-box-top" />
+      <div className="pitch-box-bot" />
       {POS.map((pos) => {
         const g = list.filter((p) => p.pos === pos);
+        const topCount = g.length > 4 ? Math.ceil(g.length / 2) : g.length;
+
         return g.map((p, i) => {
-          const delay = c++ * 0.08;
+          const delay = c++ * 0.06;
+          const isSecondRow = g.length > 4 && i >= topCount;
+          const rowLength = isSecondRow ? g.length - topCount : topCount;
+          const rowIndex = isSecondRow ? i - topCount : i;
+          const topPct =
+            g.length > 4
+              ? isSecondRow
+                ? rows[pos] + 8.5
+                : rows[pos] - 8.5
+              : rows[pos];
+          const isDragging = draggingPlayerId === p.id;
+          const isPending = pendingPlayerId === p.id;
+
           return (
             <div
               key={p.id}
-              className="pl"
+              data-pitch-player-id={p.id}
+              data-pitch-team={teamKey}
+              draggable={false}
+              className={`pl ${isDragging ? 'dragging-src' : ''} ${
+                isPending ? 'pl-pending' : ''
+              }`}
               style={{
-                left: `${((i + 1) / (g.length + 1)) * 100}%`,
-                top: `${rows[pos]}%`,
+                left: `${((rowIndex + 1) / (rowLength + 1)) * 100}%`,
+                top: `${topPct}%`,
                 animationDelay: `${delay}s`,
               }}
+              title={`${p.n} (${p.pos}) · Drag to another team`}
+              onDragStart={(e) => e.preventDefault()}
+              onContextMenu={(e) => e.preventDefault()}
+              onPointerDown={(e) => onPlayerPointerDown(e, p, teamKey)}
+              onLostPointerCapture={onPlayerLostCapture}
             >
-              {list[0] === p ? <span className="cap">C</span> : null}
+              {captainId === p.id ? <span className="cap">C</span> : null}
               <Avatar player={p} />
-              <b>{p.n.split(' ')[0]}</b>
+              <b>{p.n}</b>
+              <span className="pl-pos">{p.pos}</span>
             </div>
           );
         });
@@ -58,7 +109,6 @@ export function TeamGeneratorPage({
   sessionDate,
   selectedChipId,
   teams,
-  gv,
   generating,
   generationErrors,
   onSelectChip,
@@ -69,9 +119,8 @@ export function TeamGeneratorPage({
   onToggleBackup,
   onOpenAddBackup,
   onGenerate,
-  onChangeGv,
+  onConfirmTeamTransfer,
   onChangeCaptain,
-  onSaveGeneration,
   onOpenHistory,
   onToast,
 }: {
@@ -79,7 +128,6 @@ export function TeamGeneratorPage({
   sessionDate: string;
   selectedChipId: number | null;
   teams: GeneratedTeams | null;
-  gv: 'pitch' | 'list';
   generating: boolean;
   generationErrors: string[];
   onSelectChip: (id: number | null) => void;
@@ -90,9 +138,12 @@ export function TeamGeneratorPage({
   onToggleBackup: (id: number, nextInc: boolean) => Promise<void>;
   onOpenAddBackup: () => void;
   onGenerate: () => Promise<boolean>;
-  onChangeGv: (gv: 'pitch' | 'list') => void;
+  onConfirmTeamTransfer: (
+    playerId: number,
+    fromTeam: TeamKey,
+    toTeam: TeamKey
+  ) => Promise<void>;
   onChangeCaptain: (team: TeamKey, playerIdx: number) => void;
-  onSaveGeneration: () => Promise<void>;
   onOpenHistory: () => void;
   onToast: (msg: string) => void;
 }) {
@@ -102,6 +153,18 @@ export function TeamGeneratorPage({
     x: number;
     y: number;
     isTouch: boolean;
+  } | null>(null);
+  const [pitchDragOver, setPitchDragOver] = useState<TeamKey | null>(null);
+  const [activePitchDrag, setActivePitchDrag] = useState<{
+    player: AssignedTeamPlayer;
+    x: number;
+    y: number;
+    isTouch: boolean;
+  } | null>(null);
+  const [pendingTransfer, setPendingTransfer] = useState<{
+    player: AssignedTeamPlayer;
+    fromTeam: TeamKey;
+    toTeam: TeamKey;
   } | null>(null);
   const [newBoxName, setNewBoxName] = useState('');
   const [newBoxPos, setNewBoxPos] = useState<Position>('Defender');
@@ -115,7 +178,9 @@ export function TeamGeneratorPage({
 
   const resRef = useRef<HTMLDivElement | null>(null);
   const boxesContainerRef = useRef<HTMLDivElement | null>(null);
+  const pitchesContainerRef = useRef<HTMLDivElement | null>(null);
   const ghostRef = useRef<HTMLSpanElement | null>(null);
+  const pitchGhostRef = useRef<HTMLDivElement | null>(null);
   const onMoveChipRef = useRef(onMoveChip);
   onMoveChipRef.current = onMoveChip;
 
@@ -315,11 +380,95 @@ export function TeamGeneratorPage({
     [cleanupDragGlobals, findDropBoxAt]
   );
 
+  const pitchDragSessionRef = useRef<{
+    pointerId: number;
+    isTouch: boolean;
+    sourceEl: HTMLElement;
+    player: AssignedTeamPlayer;
+    sourceTeam: TeamKey;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    started: boolean;
+    dropTarget: TeamKey | null;
+    scrollTarget: Window | HTMLElement;
+    scrollCarryY: number;
+    rafId: number | null;
+    lastTime: number;
+    detachListeners: (() => void) | null;
+  } | null>(null);
+
+  const findDropTeamAt = useCallback((x: number, y: number): TeamKey | null => {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    const els = document.elementsFromPoint(x, y);
+    for (const el of els) {
+      const target = (el as HTMLElement).closest?.('[data-team-pitch]') as HTMLElement | null;
+      const team = target?.dataset.teamPitch;
+      if (team === 'A' || team === 'B' || team === 'C') {
+        return team;
+      }
+    }
+    return null;
+  }, []);
+
+  const cleanupPitchDragGlobals = useCallback(() => {
+    const session = pitchDragSessionRef.current;
+    pitchDragSessionRef.current = null;
+    if (session) {
+      if (session.rafId !== null) {
+        window.cancelAnimationFrame(session.rafId);
+      }
+      if (session.detachListeners) {
+        session.detachListeners();
+        session.detachListeners = null;
+      }
+      try {
+        if (session.sourceEl.hasPointerCapture?.(session.pointerId)) {
+          session.sourceEl.releasePointerCapture(session.pointerId);
+        }
+      } catch {
+        // Ignore if element is no longer capturing
+      }
+    }
+    document.documentElement.classList.remove('dragging-player', 'dragging-touch-lock');
+    document.body.classList.remove('dragging-player', 'dragging-touch-lock');
+    setPitchDragOver(null);
+    setActivePitchDrag(null);
+  }, []);
+
+  const finishPitchDrag = useCallback(
+    (e?: PointerEvent, commitDrop = false) => {
+      const session = pitchDragSessionRef.current;
+      if (!session) return;
+      if (e && e.pointerId !== session.pointerId) return;
+
+      const finalX = e ? e.clientX : session.x;
+      const finalY = e ? e.clientY : session.y;
+      const wasStarted = session.started;
+      const targetTeam = wasStarted ? findDropTeamAt(finalX, finalY) : null;
+      const sourceTeam = session.sourceTeam;
+      const draggedPlayer = session.player;
+
+      cleanupPitchDragGlobals();
+
+      if (wasStarted && commitDrop && targetTeam && targetTeam !== sourceTeam) {
+        setPendingTransfer({
+          player: draggedPlayer,
+          fromTeam: sourceTeam,
+          toTeam: targetTeam,
+        });
+      }
+    },
+    [cleanupPitchDragGlobals, findDropTeamAt]
+  );
+
   useEffect(() => {
     return () => {
       cleanupDragGlobals();
+      cleanupPitchDragGlobals();
     };
-  }, [cleanupDragGlobals]);
+  }, [cleanupDragGlobals, cleanupPitchDragGlobals]);
 
   const startChipPointerDrag = (
     e: React.PointerEvent<HTMLSpanElement>,
@@ -477,6 +626,163 @@ export function TeamGeneratorPage({
     }
   };
 
+  const startPitchPlayerDrag = (
+    e: React.PointerEvent<HTMLDivElement>,
+    player: AssignedTeamPlayer,
+    sourceTeam: TeamKey
+  ) => {
+    if (pendingTransfer) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (pitchDragSessionRef.current) {
+      cleanupPitchDragGlobals();
+    }
+
+    const sourceEl = e.currentTarget;
+    const isTouch = e.pointerType !== 'mouse';
+    const dragThreshold = isTouch ? 8 : 6;
+
+    try {
+      sourceEl.setPointerCapture(e.pointerId);
+    } catch {
+      // Fallback to window listeners if capture is unavailable
+    }
+
+    if (isTouch) {
+      document.documentElement.classList.add('dragging-touch-lock');
+      document.body.classList.add('dragging-touch-lock');
+    }
+
+    const handlePointerMove = (ev: PointerEvent) => {
+      const session = pitchDragSessionRef.current;
+      if (!session || ev.pointerId !== session.pointerId) return;
+
+      session.x = ev.clientX;
+      session.y = ev.clientY;
+
+      if (!session.started) {
+        const dist = Math.hypot(ev.clientX - session.startX, ev.clientY - session.startY);
+        if (dist < dragThreshold) return;
+        session.started = true;
+        document.documentElement.classList.add('dragging-player');
+        document.body.classList.add('dragging-player');
+        setActivePitchDrag({
+          player: session.player,
+          x: ev.clientX,
+          y: ev.clientY,
+          isTouch: session.isTouch,
+        });
+      }
+
+      if (ev.cancelable) ev.preventDefault();
+
+      if (pitchGhostRef.current) {
+        pitchGhostRef.current.style.transform = formatGhostTransform(
+          ev.clientX,
+          ev.clientY,
+          session.isTouch
+        );
+      }
+
+      const hit = findDropTeamAt(ev.clientX, ev.clientY);
+      if (hit !== session.dropTarget) {
+        session.dropTarget = hit;
+        setPitchDragOver(hit);
+      }
+
+      const speed = computeAutoScrollSpeed(ev.clientY, session.scrollTarget, session.isTouch);
+      if (speed !== 0 && session.rafId === null) {
+        session.lastTime = performance.now();
+        const tick = (now: number) => {
+          const cur = pitchDragSessionRef.current;
+          if (!cur || !cur.started) return;
+          const dt = Math.min(32, Math.max(8, now - cur.lastTime));
+          cur.lastTime = now;
+
+          const curSpeed = computeAutoScrollSpeed(cur.y, cur.scrollTarget, cur.isTouch);
+          if (curSpeed === 0) {
+            cur.rafId = null;
+            return;
+          }
+          scrollSessionBy(cur, curSpeed * (dt / 16.67));
+
+          const nextHit = findDropTeamAt(cur.x, cur.y);
+          if (nextHit !== cur.dropTarget) {
+            cur.dropTarget = nextHit;
+            setPitchDragOver(nextHit);
+          }
+          cur.rafId = window.requestAnimationFrame(tick);
+        };
+        session.rafId = window.requestAnimationFrame(tick);
+      } else if (speed === 0 && session.rafId !== null) {
+        window.cancelAnimationFrame(session.rafId);
+        session.rafId = null;
+      }
+    };
+
+    const handleTouchMove = (ev: TouchEvent) => {
+      if (pitchDragSessionRef.current && ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    const handlePreventDefault = (ev: Event) => {
+      if (pitchDragSessionRef.current && ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+
+    const handlePointerUp = (ev: PointerEvent) => finishPitchDrag(ev, true);
+    const handlePointerCancel = (ev: PointerEvent) => finishPitchDrag(ev, false);
+    const handleBlur = () => finishPitchDrag(undefined, false);
+    const handleVisibilityChange = () => {
+      if (document.hidden) finishPitchDrag(undefined, false);
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+    window.addEventListener('touchmove', handleTouchMove, { passive: false });
+    window.addEventListener('contextmenu', handlePreventDefault);
+    window.addEventListener('selectstart', handlePreventDefault);
+    window.addEventListener('blur', handleBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    pitchDragSessionRef.current = {
+      pointerId: e.pointerId,
+      isTouch,
+      sourceEl,
+      player,
+      sourceTeam,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      started: false,
+      dropTarget: null,
+      scrollTarget: findScrollContainer(pitchesContainerRef.current),
+      scrollCarryY: 0,
+      rafId: null,
+      lastTime: performance.now(),
+      detachListeners: () => {
+        window.removeEventListener('pointermove', handlePointerMove);
+        window.removeEventListener('pointerup', handlePointerUp);
+        window.removeEventListener('pointercancel', handlePointerCancel);
+        window.removeEventListener('touchmove', handleTouchMove);
+        window.removeEventListener('contextmenu', handlePreventDefault);
+        window.removeEventListener('selectstart', handlePreventDefault);
+        window.removeEventListener('blur', handleBlur);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      },
+    };
+  };
+
+  const handlePitchLostPointerCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    const session = pitchDragSessionRef.current;
+    if (session && session.pointerId === e.pointerId) {
+      finishPitchDrag(undefined, false);
+    }
+  };
+
   const pt = getGeneratorParticipants(club, sessionDate);
   const n = pt.length;
   const validation = validateParticipantsForGeneration(pt, club.comparisonBoxes);
@@ -571,6 +877,7 @@ export function TeamGeneratorPage({
   };
 
   const handleGenerateClick = async () => {
+    setPendingTransfer(null);
     const success = await onGenerate();
     if (!success) {
       onToast('Cannot generate: fix comparison box assignments.');
@@ -582,26 +889,63 @@ export function TeamGeneratorPage({
     }, 30);
   };
 
-  const handleCopyWhatsApp = () => {
-    if (!teams) return;
-    const text = (Object.entries(teams) as [TeamKey, AssignedTeamPlayer[]][])
-      .map(
-        ([k, L]) =>
-          `*TEAM ${k}*\nCaptain: ${L[0]?.n || ''}\n` +
-          L.map((p, i) => `${i + 1}. ${p.n} — ${p.pos}`).join('\n')
-      )
-      .join('\n\n');
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(text).then(
-        () => onToast('Copied for WhatsApp'),
-        () => onToast('Copy blocked by browser')
-      );
-    } else {
+  const pitchTeams = useMemo<GeneratedTeams | null>(() => {
+    if (!teams) return null;
+    if (!pendingTransfer) return teams;
+    const next: GeneratedTeams = {
+      A: [...teams.A],
+      B: [...teams.B],
+      C: [...teams.C],
+    };
+    next[pendingTransfer.fromTeam] = next[pendingTransfer.fromTeam].filter(
+      (p) => p.id !== pendingTransfer.player.id
+    );
+    next[pendingTransfer.toTeam] = [
+      ...next[pendingTransfer.toTeam].filter(
+        (p) => p.id !== pendingTransfer.player.id
+      ),
+      pendingTransfer.player,
+    ];
+    return next;
+  }, [teams, pendingTransfer]);
+
+  const simpleListText = useMemo(
+    () => (teams ? formatSimpleTeamListText(teams) : ''),
+    [teams]
+  );
+
+  const whatsappUrl = useMemo(() => {
+    if (!teams) return 'https://wa.me/';
+    const msg = formatWhatsAppTeamsMessage(teams);
+    return `https://wa.me/?text=${encodeURIComponent(msg)}`;
+  }, [teams]);
+
+  const handleCopySimpleList = async () => {
+    if (!simpleListText) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(simpleListText);
+        onToast('Team list copied');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = simpleListText;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      onToast('Team list copied');
+    } catch {
       onToast('Copy blocked by browser');
     }
   };
 
-  const teamKeys = teams ? (Object.keys(teams) as TeamKey[]) : [];
   const allErrors = generationErrors.length > 0 ? generationErrors : validation.errors;
 
   return (
@@ -1059,125 +1403,192 @@ export function TeamGeneratorPage({
       </div>
 
       <div ref={resRef}>
-        {teams ? (
+        {teams && pitchTeams ? (
           <>
-            <div className="tabs">
-              <button
-                type="button"
-                className={gv === 'pitch' ? 'on' : ''}
-                onClick={() => onChangeGv('pitch')}
-              >
-                Pitch lineup
-              </button>
-              <button
-                type="button"
-                className={gv === 'list' ? 'on' : ''}
-                onClick={() => onChangeGv('list')}
-              >
-                Long list
-              </button>
-            </div>{' '}
-            <button
-              className="btn sm"
-              type="button"
-              onClick={() => void onSaveGeneration()}
+            <div
+              ref={pitchesContainerRef}
+              className="card"
+              data-testid="pitch-results"
+              style={{ marginTop: 12 }}
             >
-              Save generation
-            </button>{' '}
-            <button
-              className="btn ghost sm"
-              type="button"
-              onClick={handleCopyWhatsApp}
-            >
-              Copy WhatsApp text
-            </button>{' '}
-            <button
-              className="btn ghost sm"
-              type="button"
-              onClick={() =>
-                exportTeamImage(club.name, teams, ['A', 'B', 'C'], gv)
-              }
-            >
-              Image: all teams
-            </button>{' '}
-            <button
-              className="btn ghost sm"
-              type="button"
-              onClick={() =>
-                exportTeamImage(club.name, teams, ['A', 'B', 'C'], 'pitch')
-              }
-            >
-              Pitch image
-            </button>
-            <div style={{ marginTop: 8 }}>
-              {teamKeys.map((t) => (
-                <button
-                  key={t}
-                  className="btn ghost sm"
-                  type="button"
-                  style={{ marginRight: 6 }}
-                  onClick={() => exportTeamImage(club.name, teams, [t], gv)}
-                >
-                  Image: Team {t}
-                </button>
-              ))}{' '}
-              <button
-                className="btn ghost sm"
-                type="button"
-                onClick={onOpenHistory}
-              >
-                History ({club.generations.length})
-              </button>
+              <div className="simple-teams-head">
+                <div>
+                  <h3 style={{ marginBottom: 4 }}>
+                    A. Pitch Results · Drag players between teams
+                  </h3>
+                  <p className="mut">
+                    Hold and drag any player onto another team&apos;s pitch to propose a transfer. Each change requires confirmation.
+                  </p>
+                </div>
+                <div className="simple-teams-actions">
+                  <button
+                    className="btn ghost sm"
+                    type="button"
+                    onClick={() =>
+                      exportTeamImage(club.name, teams, ['A', 'B', 'C'], 'pitch')
+                    }
+                  >
+                    Pitch image
+                  </button>
+                  {TEAM_KEYS.map((t) => (
+                    <button
+                      key={t}
+                      className="btn ghost sm"
+                      type="button"
+                      onClick={() =>
+                        exportTeamImage(club.name, teams, [t], 'pitch')
+                      }
+                    >
+                      Image: Team {t}
+                    </button>
+                  ))}
+                  <button
+                    className="btn ghost sm"
+                    type="button"
+                    onClick={onOpenHistory}
+                  >
+                    History ({club.generations.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid g3">
+                {TEAM_KEYS.map((t, idx) => {
+                  const list = pitchTeams[t];
+                  const confirmedList = teams[t];
+                  const captainId = confirmedList[0]?.id ?? null;
+                  return (
+                    <div
+                      key={t}
+                      data-team-pitch={t}
+                      className={`card pitch-card ${
+                        pitchDragOver === t ? 'pitch-ov' : ''
+                      }`}
+                      style={{ animation: `pg .5s ${idx * 0.15}s both` }}
+                    >
+                      <h3>
+                        Team {t} ({list.length}) · captain:{' '}
+                        <select
+                          value={0}
+                          disabled={pendingTransfer !== null}
+                          style={{ width: 'auto', margin: 0, padding: 3 }}
+                          onChange={(e) =>
+                            onChangeCaptain(t, Number(e.target.value))
+                          }
+                        >
+                          {confirmedList.map((p, i) => (
+                            <option key={p.id} value={i}>
+                              {p.n}
+                            </option>
+                          ))}
+                        </select>
+                      </h3>
+                      <PitchView
+                        teamKey={t}
+                        list={list}
+                        captainId={captainId}
+                        draggingPlayerId={activePitchDrag?.player.id ?? null}
+                        pendingPlayerId={
+                          pendingTransfer && pendingTransfer.toTeam === t
+                            ? pendingTransfer.player.id
+                            : null
+                        }
+                        onPlayerPointerDown={startPitchPlayerDrag}
+                        onPlayerLostCapture={handlePitchLostPointerCapture}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="grid g3" style={{ marginTop: 12 }}>
-              {teamKeys.map((t, idx) => {
-                const list = teams[t];
-                return (
+            <div
+              className="card simple-teams-card"
+              data-testid="simple-team-list"
+            >
+              <div className="simple-teams-head">
+                <div>
+                  <h3 style={{ marginBottom: 4 }}>
+                    B. Simple Copyable Team List
+                  </h3>
+                  <p className="mut">
+                    Names only from the latest confirmed teams — ready to copy or share on WhatsApp.
+                  </p>
+                </div>
+                <div className="simple-teams-actions">
+                  <button
+                    className="btn ghost sm"
+                    type="button"
+                    onClick={() => void handleCopySimpleList()}
+                  >
+                    Copy team list
+                  </button>
+                  <a
+                    href={whatsappUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn wa-btn sm"
+                  >
+                    Share on WhatsApp
+                  </a>
+                </div>
+              </div>
+
+              <div className="simple-teams-grid">
+                {TEAM_KEYS.map((t) => (
                   <div
                     key={t}
-                    className="card"
-                    style={{ animation: `pg .6s ${idx * 0.25}s both` }}
+                    className="simple-team-box"
+                    data-simple-team={t}
                   >
-                    <h3>
-                      Team {t} ({list.length}) · captain:{' '}
-                      <select
-                        value={0}
-                        style={{ width: 'auto', margin: 0, padding: 3 }}
-                        onChange={(e) =>
-                          onChangeCaptain(t, Number(e.target.value))
-                        }
-                      >
-                        {list.map((p, i) => (
-                          <option key={p.id} value={i}>
-                            {p.n}
-                          </option>
-                        ))}
-                      </select>
-                    </h3>
-                    {gv === 'pitch' ? (
-                      <PitchView list={list} />
-                    ) : (
-                      list.map((p, i) => (
-                        <div
-                          key={p.id}
-                          className="row"
-                          style={{ animation: `pg .4s ${i * 0.06}s both` }}
-                        >
-                          {i + 1}. {p.n}
-                          <span className="mut" style={{ marginLeft: 'auto' }}>
-                            {p.pos} · {p.boxName || getBoxName(club.comparisonBoxes, p.boxId)}
-                          </span>
-                        </div>
-                      ))
-                    )}
+                    <div className="simple-team-title">TEAM {t}</div>
+                    <ol className="simple-team-list">
+                      {teams[t].map((p) => (
+                        <li key={p.id}>{p.n}</li>
+                      ))}
+                    </ol>
                   </div>
-                );
-              })}
+                ))}
+              </div>
             </div>
           </>
         ) : null}
       </div>
+
+      {activePitchDrag ? (
+        <div
+          ref={pitchGhostRef}
+          className="pl-ghost"
+          style={{
+            transform: formatGhostTransform(
+              activePitchDrag.x,
+              activePitchDrag.y,
+              activePitchDrag.isTouch
+            ),
+          }}
+        >
+          <Avatar player={activePitchDrag.player} />
+          <b>{activePitchDrag.player.n}</b>
+          <span className="pl-pos">{activePitchDrag.player.pos}</span>
+        </div>
+      ) : null}
+
+      {pendingTransfer ? (
+        <ConfirmTeamTransferModal
+          player={pendingTransfer.player}
+          fromTeam={pendingTransfer.fromTeam}
+          toTeam={pendingTransfer.toTeam}
+          onConfirm={async () => {
+            await onConfirmTeamTransfer(
+              pendingTransfer.player.id,
+              pendingTransfer.fromTeam,
+              pendingTransfer.toTeam
+            );
+            setPendingTransfer(null);
+          }}
+          onCancel={() => setPendingTransfer(null)}
+        />
+      ) : null}
     </>
   );
 }

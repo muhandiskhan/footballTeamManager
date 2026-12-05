@@ -77,6 +77,9 @@ type ActiveModal =
   | { type: 'printReport'; title: string; rows: (string | number)[][] }
   | null;
 
+const TOKEN_STORAGE_KEY = 'pb_auth_token';
+const PAGE_STORAGE_KEY = 'pb_active_page';
+
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -106,9 +109,9 @@ export default function App() {
   const [rk, setRk] = useState<'Attendance' | 'Fewest absences' | 'Outstanding'>(
     'Attendance'
   );
-  const [gv, setGv] = useState<'pitch' | 'list'>('pitch');
   const [selectedChipId, setSelectedChipId] = useState<number | null>(null);
   const [teams, setTeams] = useState<GeneratedTeams | null>(null);
+  const [activeGenerationId, setActiveGenerationId] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [generationErrors, setGenerationErrors] = useState<string[]>([]);
   const [selectedPlayerIds, setSelectedPlayerIds] = useState<number[]>([]);
@@ -121,30 +124,6 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
-
-  useEffect(() => {
-    let mounted = true;
-    api
-      .getAuthStatus()
-      .then((status) => {
-        if (!mounted) return;
-        setNeedsSetup(status.needsSetup);
-        setPlatformName(status.platformName || 'PitchBoard');
-        setTheme(status.defaultTheme || 'dark');
-      })
-      .catch(() => {
-        // Handled on login attempt
-      })
-      .finally(() => {
-        if (mounted) setLoadingStatus(false);
-      });
-
-    return () => {
-      mounted = false;
-      if (toastTimer.current) window.clearTimeout(toastTimer.current);
-      if (skeletonTimer.current) window.clearTimeout(skeletonTimer.current);
-    };
-  }, []);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -161,16 +140,37 @@ export default function App() {
   const navigate = (nextPage: string) => {
     setPage(nextPage);
     setMore(false);
+    try {
+      window.localStorage.setItem(PAGE_STORAGE_KEY, nextPage);
+    } catch {
+      // Ignore storage errors
+    }
     triggerSkeleton();
   };
 
-  const startSession = async (nextToken: string, nextUser: AuthUser) => {
+  const startSession = async (
+    nextToken: string,
+    nextUser: AuthUser,
+    preferredPage?: string
+  ) => {
+    const allowedPages = NAVS[nextUser.role].map((n) => n[0]);
+    const initialPage =
+      preferredPage && allowedPages.includes(preferredPage)
+        ? preferredPage
+        : allowedPages[0];
     setToken(nextToken);
     setUser(nextUser);
-    setPage(NAVS[nextUser.role][0][0]);
+    setPage(initialPage);
     setMore(false);
     setTeams(null);
+    setActiveGenerationId(null);
     setSelectedChipId(null);
+    try {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, nextToken);
+      window.localStorage.setItem(PAGE_STORAGE_KEY, initialPage);
+    } catch {
+      // Ignore storage errors
+    }
     triggerSkeleton();
 
     if (nextUser.role === 'super') {
@@ -180,8 +180,58 @@ export default function App() {
     } else {
       const clubData = await api.getClub(nextToken);
       setClub(clubData);
+      const latestGen = clubData.generations[0] || null;
+      setTeams(latestGen ? latestGen.teams : null);
+      setActiveGenerationId(latestGen ? latestGen.id : null);
     }
   };
+
+  useEffect(() => {
+    let mounted = true;
+    const init = async () => {
+      try {
+        const status = await api.getAuthStatus();
+        if (!mounted) return;
+        setNeedsSetup(status.needsSetup);
+        setPlatformName(status.platformName || 'PitchBoard');
+        setTheme(status.defaultTheme || 'dark');
+
+        let savedToken: string | null = null;
+        let savedPage: string | undefined;
+        try {
+          savedToken = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+          savedPage = window.localStorage.getItem(PAGE_STORAGE_KEY) || undefined;
+        } catch {
+          savedToken = null;
+        }
+        if (savedToken) {
+          try {
+            const me = await api.getMe(savedToken);
+            if (!mounted) return;
+            await startSession(savedToken, me.user, savedPage);
+          } catch {
+            try {
+              window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+              window.localStorage.removeItem(PAGE_STORAGE_KEY);
+            } catch {
+              // Ignore storage errors
+            }
+          }
+        }
+      } catch {
+        // Handled on login attempt
+      } finally {
+        if (mounted) setLoadingStatus(false);
+      }
+    };
+    void init();
+
+    return () => {
+      mounted = false;
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      if (skeletonTimer.current) window.clearTimeout(skeletonTimer.current);
+    };
+  }, []);
 
   const handleLogin = async (
     username: string,
@@ -213,12 +263,19 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    try {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+      window.localStorage.removeItem(PAGE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setModal(null);
     setToken(null);
     setUser(null);
     setSuperOverview(null);
     setClub(null);
     setTeams(null);
+    setActiveGenerationId(null);
     setSelectedChipId(null);
     setSelectedPlayerIds([]);
     setMore(false);
@@ -393,7 +450,6 @@ export default function App() {
             sessionDate={sessionDate}
             selectedChipId={selectedChipId}
             teams={teams}
-            gv={gv}
             generating={generating}
             generationErrors={generationErrors}
             onSelectChip={setSelectedChipId}
@@ -402,6 +458,7 @@ export default function App() {
               if (targetId === null) return;
               setSelectedChipId(null);
               setTeams(null);
+              setActiveGenerationId(null);
               setGenerationErrors([]);
               const isBackup = club.backups.some((b) => b.id === targetId);
 
@@ -458,6 +515,7 @@ export default function App() {
               const updated = await api.updateBox(token, boxId, { name, pos });
               setClub(updated);
               setTeams(null);
+              setActiveGenerationId(null);
               setGenerationErrors([]);
             }}
             onDeleteBox={async (boxId) => {
@@ -469,6 +527,7 @@ export default function App() {
               const updated = await api.updateBackup(token, id, { inc: nextInc });
               setClub(updated);
               setTeams(null);
+              setActiveGenerationId(null);
               setGenerationErrors([]);
             }}
             onOpenAddBackup={() => setModal({ type: 'addBackup' })}
@@ -477,7 +536,9 @@ export default function App() {
               setGenerationErrors([]);
               try {
                 const res = await api.generateTeams(token, sessionDate);
+                setClub(res.club);
                 setTeams(res.teams);
+                setActiveGenerationId(res.generationId);
                 return true;
               } catch (e) {
                 if (e instanceof ApiError && e.errors && e.errors.length > 0) {
@@ -488,31 +549,56 @@ export default function App() {
                   ]);
                 }
                 setTeams(null);
+                setActiveGenerationId(null);
                 return false;
               } finally {
                 setGenerating(false);
               }
             }}
-            onChangeGv={setGv}
-            onChangeCaptain={(team: TeamKey, playerIdx: number) => {
-              setTeams((prev) => {
-                if (!prev) return prev;
-                const list = [...prev[team]];
-                const [picked] = list.splice(playerIdx, 1);
-                if (!picked) return prev;
-                list.unshift(picked);
-                return { ...prev, [team]: list };
+            onConfirmTeamTransfer={async (playerId, fromTeam, toTeam) => {
+              let targetGenId = activeGenerationId;
+              if (!targetGenId && teams) {
+                const savedClub = await api.saveGeneration(token, teams);
+                setClub(savedClub);
+                targetGenId = savedClub.generations[0]?.id ?? null;
+                setActiveGenerationId(targetGenId);
+              }
+              if (!targetGenId) {
+                throw new Error('No active team generation found. Generate teams first.');
+              }
+              const res = await api.transferGenerationPlayer(token, targetGenId, {
+                playerId,
+                fromTeam,
+                toTeam,
               });
+              setClub(res.club);
+              setTeams(res.teams);
+              setActiveGenerationId(res.generationId);
+              showToast(`Moved player to Team ${toTeam}`);
             }}
-            onSaveGeneration={async () => {
+            onChangeCaptain={async (team: TeamKey, playerIdx: number) => {
               if (!teams) return;
+              const picked = teams[team][playerIdx];
+              if (!picked) return;
+              const prevTeams = teams;
+              const nextList = [...teams[team]];
+              nextList.splice(playerIdx, 1);
+              nextList.unshift(picked);
+              setTeams({ ...teams, [team]: nextList });
+
+              if (!activeGenerationId) return;
               try {
-                const updated = await api.saveGeneration(token, teams);
-                setClub(updated);
-                showToast('Generation saved');
+                const res = await api.setGenerationCaptain(token, activeGenerationId, {
+                  team,
+                  playerId: picked.id,
+                });
+                setClub(res.club);
+                setTeams(res.teams);
+                setActiveGenerationId(res.generationId);
               } catch (e) {
+                setTeams(prevTeams);
                 showToast(
-                  e instanceof Error ? e.message : 'Unable to save generation.'
+                  e instanceof Error ? e.message : 'Unable to update team captain.'
                 );
               }
             }}
@@ -570,6 +656,7 @@ export default function App() {
               const updated = await api.removeBackup(token, id);
               setClub(updated);
               setTeams(null);
+              setActiveGenerationId(null);
             }}
           />
         );
@@ -835,6 +922,7 @@ export default function App() {
                   prev.filter((id) => id !== targetPlayer.id)
                 );
                 setTeams(null);
+                setActiveGenerationId(null);
                 setSelectedChipId(null);
                 setGenerationErrors([]);
                 setModal(null);
@@ -857,6 +945,7 @@ export default function App() {
             setClub(updated);
             setSelectedPlayerIds((prev) => prev.filter((id) => id !== deletedId));
             setTeams(null);
+            setActiveGenerationId(null);
             setSelectedChipId(null);
             setGenerationErrors([]);
             setModal(null);
@@ -877,6 +966,7 @@ export default function App() {
             setClub(updated);
             setSelectedPlayerIds([]);
             setTeams(null);
+            setActiveGenerationId(null);
             setSelectedChipId(null);
             setGenerationErrors([]);
             setModal(null);
@@ -897,6 +987,7 @@ export default function App() {
             setClub(updated);
             setSelectedPlayerIds([]);
             setTeams(null);
+            setActiveGenerationId(null);
             setSelectedChipId(null);
             setGenerationErrors([]);
             setModal(null);

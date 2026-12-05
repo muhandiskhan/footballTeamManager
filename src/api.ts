@@ -8,6 +8,7 @@ import type {
   PlatformOverview,
   PlatformSettings,
   Position,
+  TeamKey,
 } from './types';
 
 export interface AuthStatusResponse {
@@ -73,6 +74,8 @@ export const api = {
       method: 'POST',
       body: { username, password },
     }),
+  getMe: (token: string) =>
+    apiRequest<{ user: AuthUser }>('/api/auth/me', { token }),
   updateOwnPassword: (token: string, newPassword: string) =>
     apiRequest<{ ok: boolean }>('/api/auth/password', {
       method: 'POST',
@@ -212,20 +215,48 @@ export const api = {
       token,
     }),
   generateTeams: (token: string, sessionDate: string) =>
-    apiRequest<{ teams: GeneratedTeams; validation: GenerationValidationResult }>(
-      '/api/club/generate',
-      {
-        method: 'POST',
-        token,
-        body: { sessionDate },
-      }
-    ),
+    apiRequest<{
+      generationId: string;
+      teams: GeneratedTeams;
+      validation: GenerationValidationResult;
+      club: ClubData;
+    }>('/api/club/generate', {
+      method: 'POST',
+      token,
+      body: { sessionDate },
+    }),
   saveGeneration: (token: string, teams: GeneratedTeams) =>
     apiRequest<ClubData>('/api/club/generations', {
       method: 'POST',
       token,
       body: { teams },
     }),
+  transferGenerationPlayer: (
+    token: string,
+    generationId: string,
+    body: { playerId: number; fromTeam: TeamKey; toTeam: TeamKey }
+  ) =>
+    apiRequest<{ generationId: string; teams: GeneratedTeams; club: ClubData }>(
+      `/api/club/generations/${generationId}/transfer`,
+      {
+        method: 'POST',
+        token,
+        body,
+      }
+    ),
+  setGenerationCaptain: (
+    token: string,
+    generationId: string,
+    body: { team: TeamKey; playerId: number }
+  ) =>
+    apiRequest<{ generationId: string; teams: GeneratedTeams; club: ClubData }>(
+      `/api/club/generations/${generationId}/captain`,
+      {
+        method: 'PATCH',
+        token,
+        body,
+      }
+    ),
   recordPayment: (
     token: string,
     body: { playerId: number; amount: number; date: string; note: string }

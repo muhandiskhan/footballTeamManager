@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { getBoxName, getPlayerAttendancePct, POS } from '../data';
 import type {
+  AssignedTeamPlayer,
   ClubData,
   ClubSummary,
   ComparisonBox,
@@ -9,6 +10,7 @@ import type {
   Player,
   Position,
   SavedGeneration,
+  TeamKey,
 } from '../types';
 import { Avatar, Modal } from './SharedUI';
 
@@ -1095,6 +1097,123 @@ export function ConfirmDeletePlayersModal({
           type="button"
           disabled={deleting}
           onClick={onClose}
+        >
+          Cancel
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function ConfirmTeamTransferModal({
+  player,
+  fromTeam,
+  toTeam,
+  onConfirm,
+  onCancel,
+}: {
+  player: AssignedTeamPlayer;
+  fromTeam: TeamKey;
+  toTeam: TeamKey;
+  onConfirm: () => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+
+  return (
+    <Modal
+      onClose={() => {
+        if (!saving) onCancel();
+      }}
+    >
+      <h3>Confirm team change</h3>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 12,
+          padding: 12,
+          borderRadius: 14,
+          background: 'var(--bg2)',
+          border: '1px solid var(--b)',
+          marginBottom: 14,
+        }}
+      >
+        <Avatar player={player} />
+        <div>
+          <b style={{ display: 'block', fontSize: 15 }}>{player.n}</b>
+          <span className="mut">{player.pos}</span>
+        </div>
+      </div>
+
+      <p style={{ marginBottom: 14, lineHeight: 1.5 }}>
+        Move <b>{player.n}</b> from <b>Team {fromTeam}</b> to{' '}
+        <b>Team {toTeam}</b>?
+      </p>
+
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: '1fr auto 1fr',
+          gap: 8,
+          alignItems: 'center',
+          textAlign: 'center',
+          marginBottom: 16,
+          padding: '10px 12px',
+          borderRadius: 12,
+          background: 'var(--bg2)',
+          border: '1px solid var(--b)',
+        }}
+      >
+        <div>
+          <span className="mut" style={{ display: 'block' }}>
+            Original team
+          </span>
+          <b>Team {fromTeam}</b>
+        </div>
+        <span style={{ color: 'var(--g)', fontWeight: 700, fontSize: 18 }}>
+          →
+        </span>
+        <div>
+          <span className="mut" style={{ display: 'block' }}>
+            Destination team
+          </span>
+          <b style={{ color: 'var(--g)' }}>Team {toTeam}</b>
+        </div>
+      </div>
+
+      {err ? (
+        <p className="dn" style={{ marginBottom: 12 }}>
+          {err}
+        </p>
+      ) : null}
+
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          className="btn"
+          type="button"
+          disabled={saving}
+          onClick={async () => {
+            setSaving(true);
+            setErr('');
+            try {
+              await onConfirm();
+            } catch (e) {
+              setErr(
+                e instanceof Error ? e.message : 'Unable to save team change.'
+              );
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? 'Saving...' : 'Confirm Change'}
+        </button>
+        <button
+          className="btn ghost"
+          type="button"
+          disabled={saving}
+          onClick={onCancel}
         >
           Cancel
         </button>

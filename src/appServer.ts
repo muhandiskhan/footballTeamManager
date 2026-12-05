@@ -4,6 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { ensureSchema, formatDatabaseError, getPool } from './db.ts';
 import {
   generateStrictFairTeams,
+  TEAM_KEYS,
   validateTeamsPayloadForSave,
 } from './teamRules.ts';
 import type {
@@ -26,6 +27,7 @@ import type {
   Position,
   Punishment,
   Role,
+  TeamKey,
 } from './types.ts';
 
 interface DbUserRow {
@@ -1827,7 +1829,34 @@ export function createApiApp() {
         return;
       }
 
-      res.json({ teams: result.teams, validation: result.validation });
+      const pool = getPool();
+      const generationId = crypto.randomUUID();
+      await pool.query(
+        `INSERT INTO generations (id, club_id, teams) VALUES ($1, $2, $3::jsonb)`,
+        [generationId, clubId, JSON.stringify(result.teams)]
+      );
+      await pool.query(
+        `UPDATE clubs SET last_active_at = NOW() WHERE id = $1`,
+        [clubId]
+      );
+      const prefRes = await pool.query<{
+        notification_prefs: ClubNotificationPrefs;
+      }>(`SELECT notification_prefs FROM clubs WHERE id = $1`, [clubId]);
+      if (prefRes.rows[0]?.notification_prefs?.teamGeneration) {
+        await pool.query(
+          `INSERT INTO notifications (id, scope, club_id, text, tone)
+           VALUES ($1, 'club', $2, 'Team generation completed', 'g')`,
+          [crypto.randomUUID(), clubId]
+        );
+      }
+
+      const updatedClub = await buildClubData(clubId);
+      res.json({
+        generationId,
+        teams: result.teams,
+        validation: result.validation,
+        club: updatedClub,
+      });
     })
   );
 
@@ -1875,6 +1904,204 @@ export function createApiApp() {
         );
       }
       res.status(201).json(await buildClubData(clubId));
+    })
+  );
+
+  app.post(
+    '/api/club/generations/:id/transfer',
+    authenticate,
+    requireRole('cap'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const clubId = await getActiveCaptainClubId(req, res);
+      if (!clubId) return;
+      const generationId = req.params.id;
+      if (
+        typeof generationId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(generationId)
+      ) {
+        res.status(400).json({ error: 'Invalid generation ID.' });
+        return;
+      }
+
+      const playerId = Number(req.body?.playerId);
+      const fromTeam = req.body?.fromTeam as TeamKey;
+      const toTeam = req.body?.toTeam as TeamKey;
+      if (!Number.isInteger(playerId) || playerId <= 0) {
+        res.status(400).json({ error: 'Valid playerId is required.' });
+        return;
+      }
+      if (!TEAM_KEYS.includes(fromTeam) || !TEAM_KEYS.includes(toTeam)) {
+        res.status(400).json({ error: 'Valid source and destination teams are required.' });
+        return;
+      }
+      if (fromTeam === toTeam) {
+        res.status(400).json({ error: 'Destination team must be different from original team.' });
+        return;
+      }
+
+      const clubData = await buildClubData(clubId);
+      const rosterMap = new Map(
+        [...clubData.players, ...clubData.backups].map((p) => [p.id, p])
+      );
+      const boxMap = new Map(clubData.comparisonBoxes.map((b) => [b.id, b]));
+      const rosterPlayer = rosterMap.get(playerId);
+      if (!rosterPlayer) {
+        res.status(404).json({ error: 'Player not found in club roster.' });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      let updatedTeams: GeneratedTeams | null = null;
+      try {
+        await client.query('BEGIN');
+        const genRes = await client.query<{ teams: GeneratedTeams }>(
+          `SELECT teams FROM generations WHERE id = $1 AND club_id = $2 FOR UPDATE`,
+          [generationId, clubId]
+        );
+        const row = genRes.rows[0];
+        if (!row) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Team generation not found.' });
+          return;
+        }
+
+        const curTeams = row.teams;
+        const fromList = Array.isArray(curTeams?.[fromTeam]) ? [...curTeams[fromTeam]] : [];
+        const toList = Array.isArray(curTeams?.[toTeam]) ? [...curTeams[toTeam]] : [];
+        const playerIdx = fromList.findIndex((p) => p.id === playerId);
+        if (playerIdx === -1) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Player "${rosterPlayer.n}" is not currently assigned to Team ${fromTeam}.`,
+          });
+          return;
+        }
+
+        const existingOtherTeam = TEAM_KEYS.find(
+          (k) => k !== fromTeam && Array.isArray(curTeams?.[k]) && curTeams[k].some((p) => p.id === playerId)
+        );
+        if (existingOtherTeam) {
+          await client.query('ROLLBACK');
+          res.status(400).json({
+            error: `Player "${rosterPlayer.n}" already appears in Team ${existingOtherTeam}.`,
+          });
+          return;
+        }
+
+        fromList.splice(playerIdx, 1);
+        toList.push({
+          id: rosterPlayer.id,
+          n: rosterPlayer.n,
+          pos: rosterPlayer.pos,
+          boxId: rosterPlayer.boxId,
+          boxName: rosterPlayer.boxId ? boxMap.get(rosterPlayer.boxId)?.name : undefined,
+          photo: rosterPlayer.photo,
+        });
+
+        const nextTeams: GeneratedTeams = {
+          A: fromTeam === 'A' ? fromList : toTeam === 'A' ? toList : [...(curTeams.A || [])],
+          B: fromTeam === 'B' ? fromList : toTeam === 'B' ? toList : [...(curTeams.B || [])],
+          C: fromTeam === 'C' ? fromList : toTeam === 'C' ? toList : [...(curTeams.C || [])],
+        };
+
+        // Integrity check: ensure no player appears in more than one team
+        const seen = new Set<number>();
+        for (const k of TEAM_KEYS) {
+          for (const member of nextTeams[k]) {
+            if (seen.has(member.id)) {
+              await client.query('ROLLBACK');
+              res.status(400).json({ error: 'Transfer would create a duplicate player across teams.' });
+              return;
+            }
+            seen.add(member.id);
+          }
+        }
+
+        await client.query(
+          `UPDATE generations SET teams = $1::jsonb WHERE id = $2 AND club_id = $3`,
+          [JSON.stringify(nextTeams), generationId, clubId]
+        );
+        await client.query(
+          `UPDATE clubs SET last_active_at = NOW() WHERE id = $1`,
+          [clubId]
+        );
+        await client.query('COMMIT');
+        updatedTeams = nextTeams;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      const refreshedClub = await buildClubData(clubId);
+      res.json({ generationId, teams: updatedTeams, club: refreshedClub });
+    })
+  );
+
+  app.patch(
+    '/api/club/generations/:id/captain',
+    authenticate,
+    requireRole('cap'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const clubId = await getActiveCaptainClubId(req, res);
+      if (!clubId) return;
+      const generationId = req.params.id;
+      if (
+        typeof generationId !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(generationId)
+      ) {
+        res.status(400).json({ error: 'Invalid generation ID.' });
+        return;
+      }
+
+      const team = req.body?.team as TeamKey;
+      const playerId = Number(req.body?.playerId);
+      if (!TEAM_KEYS.includes(team) || !Number.isInteger(playerId) || playerId <= 0) {
+        res.status(400).json({ error: 'Valid team and playerId are required.' });
+        return;
+      }
+
+      const pool = getPool();
+      const client = await pool.connect();
+      let updatedTeams: GeneratedTeams | null = null;
+      try {
+        await client.query('BEGIN');
+        const genRes = await client.query<{ teams: GeneratedTeams }>(
+          `SELECT teams FROM generations WHERE id = $1 AND club_id = $2 FOR UPDATE`,
+          [generationId, clubId]
+        );
+        const row = genRes.rows[0];
+        if (!row) {
+          await client.query('ROLLBACK');
+          res.status(404).json({ error: 'Team generation not found.' });
+          return;
+        }
+        const curList = Array.isArray(row.teams?.[team]) ? [...row.teams[team]] : [];
+        const idx = curList.findIndex((p) => p.id === playerId);
+        if (idx === -1) {
+          await client.query('ROLLBACK');
+          res.status(400).json({ error: 'Selected captain is not in that team.' });
+          return;
+        }
+        const [picked] = curList.splice(idx, 1);
+        curList.unshift(picked);
+        const nextTeams: GeneratedTeams = { ...row.teams, [team]: curList };
+        await client.query(
+          `UPDATE generations SET teams = $1::jsonb WHERE id = $2 AND club_id = $3`,
+          [JSON.stringify(nextTeams), generationId, clubId]
+        );
+        await client.query('COMMIT');
+        updatedTeams = nextTeams;
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      res.json({ generationId, teams: updatedTeams, club: await buildClubData(clubId) });
     })
   );
 

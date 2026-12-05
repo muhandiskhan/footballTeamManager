@@ -1,4 +1,4 @@
-import { getBoxName } from './teamRules';
+import { getBoxName, TEAM_KEYS } from './teamRules';
 import type {
   AnyPlayer,
   AttendanceCode,
@@ -12,6 +12,17 @@ import type {
 } from './types';
 
 export { getBoxName };
+
+export function formatSimpleTeamListText(teams: GeneratedTeams): string {
+  return TEAM_KEYS.filter((k) => Array.isArray(teams[k]) && teams[k].length > 0)
+    .map((k) => `TEAM ${k}\n${teams[k].map((p, i) => `${i + 1}. ${p.n}`).join('\n')}`)
+    .join('\n\n');
+}
+
+export function formatWhatsAppTeamsMessage(teams: GeneratedTeams): string {
+  const list = formatSimpleTeamListText(teams);
+  return `⚽ FOOTBALL TEAMS\n\n${list}\n\nGood luck everyone!`;
+}
 
 export const POS: Position[] = ['Defender', 'Midfielder', 'Striker'];
 
